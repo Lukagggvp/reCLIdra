@@ -1,0 +1,32 @@
+---
+Language: Cpp
+BasedOnStyle: Google
+Standard: c++20
+ColumnLimit: 80
+IndentWidth: 2
+UseTab: Never
+AccessModifierOffset: -1
+NamespaceIndentation: None
+DerivePointerAlignment: false
+PointerAlignment: Left
+SpacesBeforeTrailingComments: 2
+SortIncludes: CaseSensitive
+IncludeBlocks: Regroup
+IncludeCategories:
+  # C system headers
+  - Regex: '^<[a-z0-9_./]+\.h>$'
+    Priority: 1
+    SortPriority: 1
+  # C++ standard library headers
+  - Regex: '^<[a-z0-9_]+>$'
+    Priority: 2
+    SortPriority: 2
+  # Third-party angle-bracket headers
+  - Regex: '^<.*>$'
+    Priority: 3
+    SortPriority: 3
+  # Project headers (root-relative)
+  - Regex: '^".*"$'
+    Priority: 4
+    SortPriority: 4
+...
