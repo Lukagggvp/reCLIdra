@@ -83,3 +83,5 @@ reclidra <command> <full_path_to_exe> [args...] [options...]
 # Launch an interactive REPL session
 .\reclidra.exe shell "C:\path\to\app.exe"
 ```
+
+### YES YOU CAN USE THIS TO PARSE HOI4.EXE!!!
