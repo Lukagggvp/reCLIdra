@@ -129,4 +129,44 @@ const StringEntry* FindStringByRva(const std::vector<StringEntry>& strings,
   return nullptr;
 }
 
+std::optional<StringMatch> FindStringContainingRva(
+    const std::vector<StringEntry>& strings, uint32_t rva) noexcept {
+  if (strings.empty()) {
+    return std::nullopt;
+  }
+  auto it = std::upper_bound(
+      strings.begin(), strings.end(), rva,
+      [](uint32_t addr, const StringEntry& entry) { return addr < entry.rva; });
+  if (it == strings.begin()) {
+    return std::nullopt;
+  }
+  --it;
+  const uint32_t diff = rva - it->rva;
+  if (diff == 0) {
+    return StringMatch{
+        .entry = &(*it),
+        .byte_offset = 0,
+        .text = it->text,
+    };
+  }
+  if (!it->is_utf16) {
+    if (diff < it->text.size()) {
+      return StringMatch{
+          .entry = &(*it),
+          .byte_offset = diff,
+          .text = std::string_view(it->text).substr(diff),
+      };
+    }
+  } else {
+    if ((diff & 1U) == 0 && (diff / 2U) < it->text.size()) {
+      return StringMatch{
+          .entry = &(*it),
+          .byte_offset = diff,
+          .text = std::string_view(it->text).substr(diff / 2U),
+      };
+    }
+  }
+  return std::nullopt;
+}
+
 }  // namespace reclidra::analysis

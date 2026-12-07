@@ -25,6 +25,10 @@ struct PdbInfo {
 // Parses Export Directory entries sorted by `rva`.
 [[nodiscard]] std::vector<ExportEntry> ParseExports(const PeImage& image);
 
+// Binary search in a sorted `exports` list for an exact RVA match.
+[[nodiscard]] const ExportEntry* FindExportByRva(
+    const std::vector<ExportEntry>& exports, uint32_t rva) noexcept;
+
 // Parses CodeView RSDS PDB debug info from the PE Debug Directory, if present.
 [[nodiscard]] std::optional<PdbInfo> ParsePdbInfo(const PeImage& image);
 

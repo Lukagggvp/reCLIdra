@@ -20,12 +20,14 @@ struct ParsedArgs {
   bool icase = false;
   bool show_xrefs = false;
   bool show_slots = false;
+  bool show_args = false;
   bool help = false;
 
   size_t limit = 50;
   size_t offset = 0;
   std::optional<size_t> count;
   size_t max_insns = 400;
+  size_t max_xrefs = 25;
   std::string xref_type = "all";
   std::string section_filter;
   std::string cache_dir;

@@ -16,6 +16,7 @@ namespace reclidra::pe {
 inline constexpr size_t kDirExport = 0;
 inline constexpr size_t kDirImport = 1;
 inline constexpr size_t kDirException = 3;
+inline constexpr size_t kDirBaseReloc = 5;
 inline constexpr size_t kDirDebug = 6;
 inline constexpr size_t kNumDataDirectories = 16;
 

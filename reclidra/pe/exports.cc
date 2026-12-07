@@ -57,6 +57,17 @@ std::vector<ExportEntry> ParseExports(const PeImage& image) {
   return exports;
 }
 
+const ExportEntry* FindExportByRva(const std::vector<ExportEntry>& exports,
+                                   uint32_t rva) noexcept {
+  auto it = std::lower_bound(
+      exports.begin(), exports.end(), rva,
+      [](const ExportEntry& entry, uint32_t addr) { return entry.rva < addr; });
+  if (it != exports.end() && it->rva == rva) {
+    return &(*it);
+  }
+  return nullptr;
+}
+
 std::optional<PdbInfo> ParsePdbInfo(const PeImage& image) {
   const DataDirectory dir = image.directory(kDirDebug);
   if (!dir.IsPresent()) {

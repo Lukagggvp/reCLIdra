@@ -1,19 +1,19 @@
 # reCLIdra
 
-A fast, standalone CLI tool for offline static analysis and reverse engineering of 64-bit Windows PE binaries.
+Offline CLI indexer and annotated disassembler for 64-bit Windows PE binaries.
 
-Built as a lightweight alternative to heavy GUI tools and script bridges for everyday reverse-engineering workflows: it indexes an entire binary in a single pass (~1 second for a ~50 MB executable), persists a compact binary `.rcidx` cache, and serves subsequent queries in tens of milliseconds. Designed for both human terminal workflows and AI agents / automation scripts (`--json`, pagination, deterministic RVAs).
+reCLIdra indexes a 50+ MB MSVC x64 executable in a single pass (under a second on a 56 MB `hoi4.exe`), writes a binary `.rcidx` cache to disk, and serves follow-up queries directly from that cache. Every command supports `--json`, pagination, and deterministic RVAs for scripts and AI agents, alongside plain terminal output and an interactive `shell` mode.
 
 ## Features
 
-- **PE64 Inspection:** headers, sections (`RVA ↔ Raw`, `RWX` permissions), IAT imports, exports, and CodeView RSDS PDB metadata.
-- **`.pdata` Function Boundaries:** exact x64 `RUNTIME_FUNCTION` table parsing without heuristics.
-- **String Discovery:** extracts null-terminated ASCII and UTF-16LE strings with XREF counts and referencing functions.
-- **Full MSVC x64 RTTI Analysis:** dumps `TypeDescriptor`, `CompleteObjectLocator`, `ClassHierarchyDescriptor` (inheritance chain), primary and secondary VTables, and slot classification (`func` / `stub` / `thunk`).
-- **Global XREF Indexing:** single-pass Zydis scan across executable sections (`call`, `jmp`, RIP-relative `lea`/`mov`/`cmp`, IAT indirect calls) plus `.rdata` pointer tables (automatically labeling VTable origins such as `ClassName::vtable[N]`).
-- **Annotated Disassembler:** disassembles an entire `.pdata` function (or a custom instruction count) with inline comments for strings, imports, RTTI VTables, and target functions.
-- **Pattern Scanning & Hex Dumps:** wildcard hex signatures (`??`) mapped to containing `.pdata` functions, plus raw hex + ASCII dumps.
-- **Local Binary Cache & REPL:** stores `.rcidx` caches next to `reclidra.exe` under `cache/<target_stem>/<timestamp>_<size>.rcidx` with automatic invalidation when a binary changes; `shell` mode keeps the index resident in RAM.
+- Parses PE64 headers, sections (`RVA <-> Raw`, `RWX` flags), IAT imports, exports, and CodeView RSDS PDB metadata.
+- Reads x64 `.pdata` `RUNTIME_FUNCTION` tables with `.xdata` `UNW_FLAG_CHAININFO` chunk stitching, stack-frame and saved-register unwind metadata, and basic-block bounds for leaf functions.
+- Extracts null-terminated ASCII and UTF-16LE strings with XREF counts, referencing functions, and MSVC `/GF` pooled suffix matching.
+- Recovers MSVC x64 RTTI (`TypeDescriptor`, `CompleteObjectLocator`, `ClassHierarchyDescriptor` with `PMD` inheritance offsets and `dbghelp` template demangling), primary and secondary VTables, and slot types (`func`, `stub`, `thunk`, `getter`, `setter`, `adjustor`, `deleting dtor`).
+- Builds a global XREF index via a `.pdata`-guided Zydis scan (`call`, `jmp`, `read`, `write`, `lea`, IAT indirect calls) plus `.reloc` `DIR64` pointer tables across `.rdata` and `.data`, labeling VTable origins like `ClassName::vtable[N]`.
+- Disassembles full `.pdata` functions (including chained chunks) or fixed ranges with `loc_` branch labels, MSVC switch jump-table detection, 1-hop IAT thunk resolution, exports, strings, and VTable annotations.
+- Recovers x64 register call arguments (`xrefs -a`), bundles function metadata, XREFs, and disassembly into one payload (`context`), reconstructs C++ class field layouts from constructors and VTable methods (`layout`), and diffs RTTI VTables and strings across builds (`diff`).
+- Scans wildcard hex patterns (`??`) mapped to containing functions, dumps raw hex + ASCII, and persists `.rcidx` caches under `cache/<target_stem>/<timestamp>_<size>.rcidx` with automatic invalidation when the binary changes.
 
 ## Building
 
@@ -25,7 +25,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-The executable is emitted directly into the repository root as `reclidra.exe`.
+The executable is emitted into the repository root as `reclidra.exe`.
 
 ## Usage
 
@@ -43,23 +43,30 @@ reclidra <command> <full_path_to_exe> [args...] [options...]
 | `index <exe> [--rebuild]` | Build or force-rebuild the `.rcidx` cache |
 | `str <exe> <query> [-i] [-x]` | Search strings (substring or glob `*`); `-x` includes XREFs |
 | `rtti <exe> <pattern> [-i] [-s]` | Search MSVC RTTI classes & VTables; `-s` previews slots |
-| `slots <exe> <vtable_rva> [-c N]` | Inspect VTable slots (`.pdata` size, `stub`/`thunk`/`func`) |
-| `xrefs <exe> <rva> [-t kind]` | Incoming XREFs (`all\|call\|jmp\|data\|ptr`) |
-| `func <exe> <rva>` | Function summary: bounds, incoming XREFs, callees, imports, strings, VTables |
-| `disasm <exe> <rva> [-c N]` | Annotated disassembly of full `.pdata` function or `N` instructions |
+| `slots <exe> <vtable_rva> [-c N]` | Inspect VTable slots (`.pdata` size, `stub`/`thunk`/`func`/getter/adjustor) |
+| `xrefs <exe> <rva> [-t kind] [-a]` | Incoming XREFs (`all\|call\|jmp\|read\|write\|lea\|data\|ptr`); `-a` recovers call args |
+| `func <exe> <rva>` | Function summary: bounds, unwind info, callers, callees, imports, strings, VTables |
+| `disasm <exe> <rva> [-c N]` | Annotated disassembly with `loc_` labels and switch jump tables |
+| `context <exe> <rva>` | Unified function bundle (metadata, VTable slots, XREFs + args, disasm) |
+| `layout <exe> <class_or_vtable>` | Reconstruct C++ class fields from constructors & VTable methods |
+| `diff <old_exe> <new_exe>` | Compare RTTI VTables (added/removed/slot changes) & strings between builds |
 | `find <exe> <hex_pattern>` | Scan wildcard hex signature (`"48 89 5C ?? 57"`) |
 | `bytes <exe> <rva> [len]` | Hex + ASCII dump (default length: 64 bytes) |
 | `shell <exe>` | Interactive REPL keeping the index loaded in RAM |
 
 ### Common Options
 
-- `--json` — emit machine-readable JSON.
-- `--limit, -n <N>` / `--offset <N>` — paginate list results (default `limit=50`, `0` = unlimited).
-- `--count, -c <N>` — instruction count (`disasm`) or slot count (`slots` / `rtti -s`).
-- `--max-insns <N>` — cap for full-function `disasm` (default `400`).
-- `--icase, -i` — case-insensitive matching (`str`, `rtti`).
-- `--section <name>` — section filter for `find` (default: executable sections, `*` = all).
-- `--no-cache` / `--rebuild` / `--cache-dir <dir>` — control `.rcidx` caching (`RECLIDRA_CACHE_DIR` env var is also supported).
+| Option | Description |
+| :--- | :--- |
+| `--json` | Emit machine-readable JSON |
+| `--limit, -n <N>` / `--offset <N>` | Paginate list results (default `limit=50`, `0` = unlimited) |
+| `--count, -c <N>` | Instruction count (`disasm`), slot count (`slots` / `rtti -s`), or method cap (`layout`) |
+| `--max-insns <N>` | Cap for full-function `disasm` / `context` (default `400`) |
+| `--max-xrefs <N>` | Cap for incoming XREFs in `context` (default `25`) |
+| `--icase, -i` | Case-insensitive matching (`str`, `rtti`, `layout`) |
+| `--args, -a` | Recover `rcx`/`rdx`/`r8`/`r9` call arguments (`xrefs`) |
+| `--section <name>` | Section filter for `find` (default: executable sections, `*` = all) |
+| `--no-cache` / `--rebuild` / `--cache-dir <dir>` | Control `.rcidx` caching (`RECLIDRA_CACHE_DIR` env var is also supported) |
 
 ### Examples
 
@@ -76,6 +83,18 @@ reclidra <command> <full_path_to_exe> [args...] [options...]
 # Summarize and disassemble a function (accepts either RVA or full VA)
 .\reclidra.exe func "C:\path\to\app.exe" 0x0012AB00
 .\reclidra.exe disasm "C:\path\to\app.exe" 0x0012AB00
+
+# Inspect incoming calls with recovered register arguments
+.\reclidra.exe xrefs "C:\path\to\app.exe" 0x0012AB00 -t call -a
+
+# Dump a single JSON bundle (metadata, VTable slots, XREFs + args, disasm)
+.\reclidra.exe context "C:\path\to\app.exe" 0x0012AB00 --json
+
+# Reconstruct C++ class fields from constructors and VTable methods
+.\reclidra.exe layout "C:\path\to\app.exe" "CButtonStandard"
+
+# Diff RTTI VTables and strings between two builds
+.\reclidra.exe diff "C:\path\to\old.exe" "C:\path\to\new.exe"
 
 # Scan for a byte signature with JSON output
 .\reclidra.exe find "C:\path\to\app.exe" "48 89 5C 24 ?? 57 48 83 EC 20" --json

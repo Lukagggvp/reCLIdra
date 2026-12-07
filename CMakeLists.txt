@@ -79,13 +79,21 @@ add_library(reclidra_pe STATIC
   reclidra/pe/pdata.cc
   reclidra/pe/pe_image.h
   reclidra/pe/pe_image.cc
+  reclidra/pe/relocs.h
+  reclidra/pe/relocs.cc
 )
 reclidra_configure_target(reclidra_pe)
 target_link_libraries(reclidra_pe PUBLIC reclidra_base)
 
 add_library(reclidra_analysis STATIC
+  reclidra/analysis/call_args.h
+  reclidra/analysis/call_args.cc
+  reclidra/analysis/class_layout.h
+  reclidra/analysis/class_layout.cc
   reclidra/analysis/disassembler.h
   reclidra/analysis/disassembler.cc
+  reclidra/analysis/index_diff.h
+  reclidra/analysis/index_diff.cc
   reclidra/analysis/pattern_scanner.h
   reclidra/analysis/pattern_scanner.cc
   reclidra/analysis/rtti_analyzer.h

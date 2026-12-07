@@ -9,6 +9,7 @@
 
 #include "reclidra/analysis/rtti_analyzer.h"
 #include "reclidra/analysis/string_scanner.h"
+#include "reclidra/pe/exports.h"
 #include "reclidra/pe/imports.h"
 #include "reclidra/pe/pdata.h"
 #include "reclidra/pe/pe_image.h"
@@ -19,6 +20,7 @@ struct AnnotationContext {
   const pe::PeImage* image = nullptr;
   const pe::PdataTable* pdata = nullptr;
   const pe::ImportTable* imports = nullptr;
+  const std::vector<pe::ExportEntry>* exports = nullptr;
   const std::vector<StringEntry>* strings = nullptr;
   const std::vector<RttiVtableEntry>* vtables = nullptr;
 };
@@ -26,10 +28,17 @@ struct AnnotationContext {
 struct DisasmInstruction {
   uint32_t rva = 0;
   uint8_t length = 0;
+  bool is_branch_target = false;
   std::string bytes_hex;
   std::string text;
   std::optional<uint32_t> target_rva;
   std::string comment;
+};
+
+struct JumpTableInfo {
+  uint32_t jmp_rva = 0;
+  uint32_t table_rva = 0;
+  std::vector<uint32_t> targets;
 };
 
 struct DisasmResult {
@@ -37,7 +46,9 @@ struct DisasmResult {
   uint32_t end_rva = 0;
   bool used_pdata = false;
   bool truncated = false;
+  uint32_t chunk_count = 1;
   std::vector<DisasmInstruction> instructions;
+  std::vector<JumpTableInfo> jump_tables;
 };
 
 enum class VtableSlotKind : uint8_t {
@@ -56,8 +67,25 @@ struct VtableSlotInfo {
   std::string summary;
 };
 
-// Disassembles an entire `.pdata` function containing `rva` (if available),
-// or falls back to `max_insns` instructions starting at `rva`.
+// Checks if `rva` is a 1-hop IAT thunk (`jmp qword ptr [rip + iat_slot]`) and
+// returns the resolved ImportEntry, or nullptr.
+[[nodiscard]] const pe::ImportEntry* ResolveIatThunk(
+    const AnnotationContext& ctx, uint32_t rva) noexcept;
+
+// Builds a human-readable inline annotation for a referenced `target_rva`.
+[[nodiscard]] std::string AnnotateTargetRva(const AnnotationContext& ctx,
+                                            uint32_t target_rva);
+
+// Estimates the end RVA of a leaf function (without .pdata) using basic-block
+// termination (`ret`, unconditional tail `jmp`, or `0xCC` padding when no
+// earlier local branch jumps past it).
+[[nodiscard]] uint32_t EstimateLeafFunctionEnd(const pe::PeImage& image,
+                                               uint32_t start_rva,
+                                               size_t max_bytes = 256,
+                                               size_t max_insns = 64);
+
+// Disassembles an entire `.pdata` function containing `rva` (including chained
+// UNW_FLAG_CHAININFO chunks), or a bounded leaf function starting at `rva`.
 [[nodiscard]] DisasmResult DisassembleFunction(const AnnotationContext& ctx,
                                                uint32_t rva,
                                                size_t max_insns = 400);

@@ -2,6 +2,7 @@
 #define RECLIDRA_ANALYSIS_XREF_INDEXER_H_
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -19,6 +20,9 @@ enum class XrefType : uint8_t {
   kJump = 1,
   kData = 2,
   kPointer = 3,
+  kRead = 4,
+  kWrite = 5,
+  kLea = 6,
 };
 
 struct XrefRecord {
@@ -33,7 +37,9 @@ struct FunctionSummary {
   uint32_t begin_rva = 0;
   uint32_t end_rva = 0;
   uint32_t func_idx = kNoFunction;
+  uint32_t chunk_count = 1;
   bool from_pdata = false;
+  std::optional<pe::UnwindSummary> unwind;
   std::vector<XrefRecord> incoming;
   std::vector<uint32_t> callees;
   std::vector<std::string> imports;
@@ -44,9 +50,9 @@ struct FunctionSummary {
 
 [[nodiscard]] const char* XrefTypeName(XrefType type) noexcept;
 
-// Performs a single-pass Zydis scan over all executable sections plus a QWORD
-// pointer scan over read-only data sections. Returns XREFs sorted by
-// `(to_rva, from_rva)`.
+// Performs a .pdata-guided Zydis scan over executable sections plus a `.reloc`
+// DIR64 (or `.rdata` fallback) pointer scan over data sections. Returns XREFs
+// sorted by `(to_rva, from_rva)`.
 [[nodiscard]] std::vector<XrefRecord> BuildXrefIndex(
     const pe::PeImage& image, const pe::PdataTable& pdata);
 
@@ -55,8 +61,8 @@ struct FunctionSummary {
     const std::vector<XrefRecord>& xrefs, uint32_t to_rva) noexcept;
 
 // Computes a rich function summary (incoming callers, outgoing callees,
-// imports, strings, RTTI vtables, and data references) for the function
-// containing `rva`.
+// imports, strings, RTTI vtables, data references, and .xdata unwind info)
+// for the function containing `rva`.
 [[nodiscard]] FunctionSummary AnalyzeFunction(
     const AnnotationContext& ctx, const std::vector<XrefRecord>& xrefs,
     uint32_t rva);

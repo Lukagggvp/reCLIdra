@@ -62,6 +62,8 @@ namespace {
       out.show_xrefs = true;
     } else if (tok == "--slots" || tok == "-s") {
       out.show_slots = true;
+    } else if (tok == "--args" || tok == "-a") {
+      out.show_args = true;
     } else if (tok == "--limit" || tok == "-n") {
       if (i + 1 >= tokens.size()) {
         return fail("Missing value for " + tok);
@@ -98,6 +100,15 @@ namespace {
         return fail("Invalid integer for --max-insns: " + tokens[i]);
       }
       out.max_insns = static_cast<size_t>(*val);
+    } else if (tok == "--max-xrefs") {
+      if (i + 1 >= tokens.size()) {
+        return fail("Missing value for --max-xrefs");
+      }
+      const auto val = base::ParseU64(tokens[++i]);
+      if (!val.has_value()) {
+        return fail("Invalid integer for --max-xrefs: " + tokens[i]);
+      }
+      out.max_xrefs = static_cast<size_t>(*val);
     } else if (tok == "--type" || tok == "-t") {
       if (i + 1 >= tokens.size()) {
         return fail("Missing value for " + tok);
@@ -208,9 +219,12 @@ std::string UsageText() {
       "  str    <exe> <query>             Search ASCII/UTF-16 strings [-i] [-x]\n"
       "  rtti   <exe> <pattern>           Search MSVC RTTI classes/VTables [-i] [-s]\n"
       "  slots  <exe> <vtable_rva>        Inspect VTable slots [-c N]\n"
-      "  xrefs  <exe> <rva>               Incoming XREFs [-t all|call|jmp|data|ptr]\n"
-      "  func   <exe> <rva>               Function summary (callers/callees/strings)\n"
+      "  xrefs  <exe> <rva>               Incoming XREFs [-t all|call|jmp|read|write|lea|data|ptr] [-a]\n"
+      "  func   <exe> <rva>               Function summary (callers/callees/strings/unwind)\n"
       "  disasm <exe> <rva>               Annotated disasm (whole .pdata func or -c N)\n"
+      "  context <exe> <rva>              Unified function context bundle (disasm+xrefs+args+rtti)\n"
+      "  layout <exe> <class_or_vtable>   Reconstruct C++ class fields from constructors & vtable\n"
+      "  diff   <old_exe> <new_exe>       Compare RTTI VTables & strings between two binaries\n"
       "  find   <exe> <hex_pattern>       Scan hex pattern ('48 89 ?? 24') [--section]\n"
       "  bytes  <exe> <rva> [len]         Hex + ASCII dump (default len: 64)\n"
       "  shell  <exe>                     Interactive REPL keeping index in RAM\n"
@@ -221,10 +235,12 @@ std::string UsageText() {
       "  --offset <N>                     Skip first N list items\n"
       "  --count, -c <N>                  Instruction or slot count\n"
       "  --max-insns <N>                  Max instructions for full-func disasm (400)\n"
-      "  --icase, -i                      Case-insensitive match (str, rtti)\n"
+      "  --max-xrefs <N>                  Max incoming XREFs in context bundle (25)\n"
+      "  --icase, -i                      Case-insensitive match (str, rtti, layout)\n"
       "  --xrefs, -x                      Include XREFs for matched strings (str)\n"
       "  --slots, -s                      Include VTable slots preview (rtti)\n"
-      "  --type, -t <kind>                XREF filter: all|call|jmp|data|ptr\n"
+      "  --args, -a                       Recover call arguments (rcx/rdx/r8/r9) in xrefs\n"
+      "  --type, -t <kind>                XREF filter: all|call|jmp|read|write|lea|data|ptr\n"
       "  --section <name>                 Section filter for find (default: exec, * = all)\n"
       "  --no-cache                       Do not read or write .rcidx cache\n"
       "  --rebuild                        Force rebuild of .rcidx cache\n"

@@ -1,5 +1,9 @@
 #include "reclidra/analysis/rtti_analyzer.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <cstring>
 #include <unordered_map>
@@ -25,6 +29,71 @@ struct ColRecord {
   return b >= 0x21 && b <= 0x7E;
 }
 
+#ifdef _WIN32
+using UnDecorateSymbolNameFn = DWORD(__stdcall*)(const char*, char*, DWORD,
+                                                 DWORD);
+
+[[nodiscard]] UnDecorateSymbolNameFn GetUnDecorateFn() noexcept {
+  static const UnDecorateSymbolNameFn kFn = []() -> UnDecorateSymbolNameFn {
+    HMODULE mod = LoadLibraryA("dbghelp.dll");
+    if (mod == nullptr) {
+      return nullptr;
+    }
+    return reinterpret_cast<UnDecorateSymbolNameFn>(
+        GetProcAddress(mod, "UnDecorateSymbolName"));
+  }();
+  return kFn;
+}
+
+[[nodiscard]] std::string DemangleTemplateWithDbgHelp(
+    std::string_view mangled) {
+  const auto fn = GetUnDecorateFn();
+  if (fn == nullptr || mangled.size() < 4) {
+    return {};
+  }
+  // Construct `??_R0<mangled_without_leading_dot>` so UnDecorateSymbolName
+  // formats it as `" ?? class Foo<Bar>"`.
+  std::string decorated = "??_R0";
+  if (mangled[0] == '.') {
+    decorated.append(mangled.substr(1));
+  } else {
+    decorated.append(mangled);
+  }
+
+  char buf[1024];
+  // UNDNAME_NO_ACCESS_SPECIFIERS (0x0080) | UNDNAME_NO_MS_KEYWORDS (0x0002)
+  constexpr DWORD kFlags = 0x0082U;
+  const DWORD written = fn(decorated.c_str(), buf, sizeof(buf), kFlags);
+  if (written == 0 || written >= sizeof(buf)) {
+    return {};
+  }
+  std::string_view res(buf, written);
+  while (!res.empty() && res.front() == ' ') {
+    res.remove_prefix(1);
+  }
+  if (res.starts_with("?? ")) {
+    res.remove_prefix(3);
+  }
+  constexpr std::string_view kSuffix = " `RTTI Type Descriptor'";
+  if (res.ends_with(kSuffix)) {
+    res.remove_suffix(kSuffix.size());
+  }
+  if (res.starts_with("class ")) {
+    res.remove_prefix(6);
+  } else if (res.starts_with("struct ")) {
+    res.remove_prefix(7);
+  } else if (res.starts_with("enum ")) {
+    res.remove_prefix(5);
+  } else if (res.starts_with("union ")) {
+    res.remove_prefix(6);
+  }
+  if (res.empty() || res == decorated) {
+    return {};
+  }
+  return std::string(res);
+}
+#endif
+
 }  // namespace
 
 std::string DemangleMsvcRttiName(std::string_view mangled) {
@@ -39,9 +108,14 @@ std::string DemangleMsvcRttiName(std::string_view mangled) {
   if (sv.empty()) {
     return std::string(mangled);
   }
-  // Keep complex template encodings intact after stripping outer prefix/suffix
-  // so we never break nested '@' template delimiters.
+  // Demangle MSVC template encodings (`?$`) via dbghelp.dll when available.
   if (sv.find("?$") != std::string_view::npos) {
+#ifdef _WIN32
+    if (std::string demangled = DemangleTemplateWithDbgHelp(mangled);
+        !demangled.empty()) {
+      return demangled;
+    }
+#endif
     return std::string(sv);
   }
 
@@ -269,7 +343,7 @@ std::vector<RttiVtableEntry> ScanMsvcRtti(const pe::PeImage& image) {
     entry.vtable_offset = col.vtable_offset;
     entry.slot_count = slot_count;
 
-    // Parse ClassHierarchyDescriptor for inheritance list.
+    // Parse ClassHierarchyDescriptor for inheritance tree and PMD offsets.
     if (col.chd_rva != 0) {
       const auto num_bases = image.ReadU32(col.chd_rva + 8);
       const auto base_array_rva = image.ReadU32(col.chd_rva + 12);
@@ -287,7 +361,13 @@ std::vector<RttiVtableEntry> ScanMsvcRtti(const pe::PeImage& image) {
           }
           const auto base_td = td_by_rva.find(*base_td_rva);
           if (base_td != td_by_rva.end()) {
-            entry.base_classes.push_back(base_td->second.name);
+            RttiBaseClass bc;
+            bc.name = base_td->second.name;
+            bc.num_contained_bases = image.ReadU32(*bcd_rva + 4).value_or(0);
+            bc.mdisp = image.ReadI32(*bcd_rva + 8).value_or(0);
+            bc.pdisp = image.ReadI32(*bcd_rva + 12).value_or(-1);
+            bc.vdisp = image.ReadI32(*bcd_rva + 16).value_or(0);
+            entry.base_classes.push_back(std::move(bc));
           }
         }
       }

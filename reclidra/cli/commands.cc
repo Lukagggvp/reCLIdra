@@ -6,7 +6,10 @@
 #include <string>
 #include <vector>
 
+#include "reclidra/analysis/call_args.h"
+#include "reclidra/analysis/class_layout.h"
 #include "reclidra/analysis/disassembler.h"
+#include "reclidra/analysis/index_diff.h"
 #include "reclidra/analysis/pattern_scanner.h"
 #include "reclidra/analysis/rtti_analyzer.h"
 #include "reclidra/analysis/string_scanner.h"
@@ -102,6 +105,12 @@ namespace {
                                    std::string_view filter) noexcept {
   if (filter.empty() || filter == "all") {
     return true;
+  }
+  if (filter == "data") {
+    return type == analysis::XrefType::kData ||
+           type == analysis::XrefType::kRead ||
+           type == analysis::XrefType::kWrite ||
+           type == analysis::XrefType::kLea;
   }
   return filter == analysis::XrefTypeName(type);
 }
@@ -415,7 +424,13 @@ int CmdRtti(Session& session, const ParsedArgs& args, std::ostream& out,
       jw.Key("base_classes");
       jw.BeginArray();
       for (const auto& b : vt->base_classes) {
-        jw.String(b);
+        jw.BeginObject();
+        jw.Field("name", b.name);
+        jw.FieldInt("mdisp", b.mdisp);
+        jw.FieldInt("pdisp", b.pdisp);
+        jw.FieldInt("vdisp", b.vdisp);
+        jw.FieldUint("num_contained_bases", b.num_contained_bases);
+        jw.EndObject();
       }
       jw.EndArray();
       if (args.show_slots) {
@@ -465,7 +480,12 @@ int CmdRtti(Session& session, const ParsedArgs& args, std::ostream& out,
         if (b > 0) {
           out << " -> ";
         }
-        out << vt->base_classes[b];
+        const auto& bc = vt->base_classes[b];
+        out << bc.name;
+        if (bc.mdisp != 0) {
+          out << "[+0x" << std::hex << std::uppercase << bc.mdisp << std::dec
+              << "]";
+        }
       }
       out << "\n";
     }
@@ -597,6 +617,7 @@ int CmdXrefs(Session& session, const ParsedArgs& args, std::ostream& out,
 
   const auto [start, end] =
       SliceWindow(filtered.size(), args.offset, args.limit);
+  const auto ctx = idx.MakeAnnotationContext(session.image());
 
   if (args.json) {
     base::JsonWriter jw(true);
@@ -614,6 +635,19 @@ int CmdXrefs(Session& session, const ParsedArgs& args, std::ostream& out,
       jw.FieldHex32("from_rva", ref.from_rva);
       jw.Field("type", analysis::XrefTypeName(ref.type));
       jw.Field("func", FormatXrefOrigin(idx, ref));
+      if (args.show_args && (ref.type == analysis::XrefType::kCall ||
+                             ref.type == analysis::XrefType::kJump)) {
+        const auto cargs = analysis::ExtractCallArgs(ctx, ref.from_rva);
+        if (!cargs.Empty()) {
+          jw.Key("args");
+          jw.BeginObject();
+          if (!cargs.rcx.empty()) jw.Field("rcx", cargs.rcx);
+          if (!cargs.rdx.empty()) jw.Field("rdx", cargs.rdx);
+          if (!cargs.r8.empty()) jw.Field("r8", cargs.r8);
+          if (!cargs.r9.empty()) jw.Field("r9", cargs.r9);
+          jw.EndObject();
+        }
+      }
       jw.EndObject();
     }
     jw.EndArray();
@@ -627,11 +661,19 @@ int CmdXrefs(Session& session, const ParsedArgs& args, std::ostream& out,
   for (size_t i = start; i < end; ++i) {
     const auto& ref = filtered[i];
     char line[160];
-    std::snprintf(line, sizeof(line), "  [%-4s] %s  in %s\n",
+    std::snprintf(line, sizeof(line), "  [%-5s] %s  in %s",
                   analysis::XrefTypeName(ref.type),
                   base::FormatRva(ref.from_rva).c_str(),
                   FormatXrefOrigin(idx, ref).c_str());
     out << line;
+    if (args.show_args && (ref.type == analysis::XrefType::kCall ||
+                           ref.type == analysis::XrefType::kJump)) {
+      const auto cargs = analysis::ExtractCallArgs(ctx, ref.from_rva);
+      if (!cargs.Empty()) {
+        out << "  (" << cargs.FormatCompact() << ")";
+      }
+    }
+    out << "\n";
   }
   if (end < filtered.size()) {
     out << "... shown " << (end - start) << " of " << filtered.size()
@@ -672,6 +714,23 @@ int CmdFunc(Session& session, const ParsedArgs& args, std::ostream& out,
     jw.FieldHex32("end_rva", fn.end_rva);
     jw.FieldUint("size", size);
     jw.FieldBool("from_pdata", fn.from_pdata);
+    jw.FieldUint("chunk_count", fn.chunk_count);
+    if (fn.unwind.has_value()) {
+      jw.Key("unwind");
+      jw.BeginObject();
+      jw.FieldUint("frame_size", fn.unwind->stack_frame_size);
+      jw.FieldUint("prolog_size", fn.unwind->prolog_size);
+      if (fn.unwind->handler_rva != 0) {
+        jw.FieldHex32("handler_rva", fn.unwind->handler_rva);
+      }
+      jw.Key("saved_regs");
+      jw.BeginArray();
+      for (const auto& reg : fn.unwind->saved_regs) {
+        jw.String(reg);
+      }
+      jw.EndArray();
+      jw.EndObject();
+    }
 
     jw.Key("incoming");
     jw.BeginArray();
@@ -733,7 +792,27 @@ int CmdFunc(Session& session, const ParsedArgs& args, std::ostream& out,
   out << "Function sub_" << base::FormatRva(fn.begin_rva).substr(2) << " ["
       << base::FormatRva(fn.begin_rva) << " .. " << base::FormatRva(fn.end_rva)
       << "]  size=" << size << "B"
-      << (fn.from_pdata ? " (.pdata)" : " (no .pdata, estimated)") << "\n";
+      << (fn.from_pdata ? " (.pdata" : " (no .pdata, estimated")
+      << (fn.chunk_count > 1 ? ", " + std::to_string(fn.chunk_count) + " chunks)"
+                             : ")")
+      << "\n";
+  if (fn.unwind.has_value()) {
+    out << "  Unwind: frame=0x" << std::hex << std::uppercase
+        << fn.unwind->stack_frame_size << std::dec
+        << "B  prolog=" << static_cast<unsigned>(fn.unwind->prolog_size) << "B";
+    if (!fn.unwind->saved_regs.empty()) {
+      out << "  saved=[";
+      for (size_t i = 0; i < fn.unwind->saved_regs.size(); ++i) {
+        if (i > 0) out << ",";
+        out << fn.unwind->saved_regs[i];
+      }
+      out << "]";
+    }
+    if (fn.unwind->handler_rva != 0) {
+      out << "  handler=" << base::FormatRva(fn.unwind->handler_rva);
+    }
+    out << "\n";
+  }
 
   const size_t cap = (args.limit == 0) ? 1000000 : args.limit;
   out << "  Incoming XREFs (" << fn.incoming.size() << "):\n";
@@ -817,11 +896,15 @@ int CmdDisasm(Session& session, const ParsedArgs& args, std::ostream& out,
     jw.FieldHex32("end_rva", res.end_rva);
     jw.FieldBool("used_pdata", res.used_pdata);
     jw.FieldBool("truncated", res.truncated);
+    jw.FieldUint("chunk_count", res.chunk_count);
     jw.Key("instructions");
     jw.BeginArray();
     for (const auto& ins : res.instructions) {
       jw.BeginObject();
       jw.FieldHex32("rva", ins.rva);
+      if (ins.is_branch_target) {
+        jw.FieldBool("branch_target", true);
+      }
       jw.Field("bytes", ins.bytes_hex);
       jw.Field("text", ins.text);
       if (ins.target_rva.has_value()) {
@@ -833,6 +916,23 @@ int CmdDisasm(Session& session, const ParsedArgs& args, std::ostream& out,
       jw.EndObject();
     }
     jw.EndArray();
+    if (!res.jump_tables.empty()) {
+      jw.Key("jump_tables");
+      jw.BeginArray();
+      for (const auto& jt : res.jump_tables) {
+        jw.BeginObject();
+        jw.FieldHex32("jmp_rva", jt.jmp_rva);
+        jw.FieldHex32("table_rva", jt.table_rva);
+        jw.Key("targets");
+        jw.BeginArray();
+        for (uint32_t t : jt.targets) {
+          jw.String(base::FormatRva(t));
+        }
+        jw.EndArray();
+        jw.EndObject();
+      }
+      jw.EndArray();
+    }
     jw.EndObject();
     out << jw.TakeString();
     return 0;
@@ -841,15 +941,37 @@ int CmdDisasm(Session& session, const ParsedArgs& args, std::ostream& out,
   out << "Disasm [" << base::FormatRva(res.start_rva) << " .. "
       << base::FormatRva(res.end_rva) << "] (" << res.instructions.size()
       << " insns" << (res.used_pdata ? ", .pdata" : "")
+      << (res.chunk_count > 1 ? ", " + std::to_string(res.chunk_count) + " chunks"
+                              : "")
       << (res.truncated ? ", truncated" : "") << "):\n";
 
   for (const auto& ins : res.instructions) {
+    if (ins.is_branch_target) {
+      out << "loc_" << base::FormatRva(ins.rva).substr(2) << ":\n";
+    }
     out << "  " << base::FormatRva(ins.rva) << "  " << std::left
         << std::setw(24) << ins.bytes_hex << "  " << std::setw(42) << ins.text;
     if (!ins.comment.empty()) {
       out << " ; " << ins.comment;
     }
     out << "\n";
+  }
+  if (!res.jump_tables.empty()) {
+    out << "\nJump Tables (" << res.jump_tables.size() << "):\n";
+    for (const auto& jt : res.jump_tables) {
+      out << "  jmp " << base::FormatRva(jt.jmp_rva) << " -> table "
+          << base::FormatRva(jt.table_rva) << " (" << jt.targets.size()
+          << " cases): ";
+      const size_t cap = std::min<size_t>(jt.targets.size(), 16);
+      for (size_t i = 0; i < cap; ++i) {
+        if (i > 0) out << ", ";
+        out << base::FormatRva(jt.targets[i]);
+      }
+      if (jt.targets.size() > cap) {
+        out << ", ...";
+      }
+      out << "\n";
+    }
   }
   if (res.truncated) {
     out << "... truncated at --max-insns " << args.max_insns << "\n";
@@ -969,6 +1091,550 @@ int CmdBytes(Session& session, const ParsedArgs& args, std::ostream& out,
   return 0;
 }
 
+[[nodiscard]] const char* InferFieldTypeName(
+    const analysis::ClassFieldAccess& f) noexcept {
+  if (f.is_subobject && f.size == 0) {
+    return "subobject";
+  }
+  if (f.is_float) {
+    if (f.size == 4) return "float";
+    if (f.size == 8) return "double";
+    if (f.size == 16) return "__m128";
+  }
+  switch (f.size) {
+    case 1:
+      return "uint8_t";
+    case 2:
+      return "uint16_t";
+    case 4:
+      return "uint32_t";
+    case 8:
+      return "uint64_t / ptr";
+    case 16:
+      return "__m128i";
+    default:
+      return "unknown";
+  }
+}
+
+int CmdContext(Session& session, const ParsedArgs& args, std::ostream& out,
+               std::ostream& err) {
+  if (args.positional.empty()) {
+    err << "error: context requires <rva>\n";
+    return 1;
+  }
+  const auto rva =
+      base::ParseRva(args.positional[0], session.image().image_base());
+  if (!rva.has_value()) {
+    err << "error: invalid RVA/VA: " << args.positional[0] << "\n";
+    return 1;
+  }
+
+  std::string warn;
+  session.EnsureIndex(MakeIndexOptions(args), &warn);
+  if (!warn.empty()) {
+    err << "[warn] " << warn << "\n";
+  }
+
+  const auto& idx = session.index();
+  const auto ctx = idx.MakeAnnotationContext(session.image());
+  const auto fn = analysis::AnalyzeFunction(ctx, idx.xrefs, *rva);
+  const auto dis =
+      analysis::DisassembleFunction(ctx, fn.begin_rva, args.max_insns);
+
+  // Collect owning VTable slots (via pointer XREFs targeting function entry).
+  std::vector<std::string> vtable_slots;
+  for (const auto& inc : fn.incoming) {
+    if (inc.type == analysis::XrefType::kPointer) {
+      const std::string origin = FormatXrefOrigin(idx, inc);
+      if (origin != "<none>") {
+        vtable_slots.push_back(origin);
+      }
+    }
+  }
+
+  const size_t xcap =
+      (args.max_xrefs == 0) ? fn.incoming.size()
+                            : std::min(fn.incoming.size(), args.max_xrefs);
+
+  if (args.json) {
+    base::JsonWriter jw(true);
+    jw.BeginObject();
+    jw.FieldHex32("begin_rva", fn.begin_rva);
+    jw.FieldHex32("end_rva", fn.end_rva);
+    jw.FieldUint("size", fn.end_rva > fn.begin_rva ? (fn.end_rva - fn.begin_rva)
+                                                   : 0U);
+    jw.FieldBool("from_pdata", fn.from_pdata);
+    jw.FieldUint("chunk_count", fn.chunk_count);
+
+    if (fn.unwind.has_value()) {
+      jw.Key("unwind");
+      jw.BeginObject();
+      jw.FieldUint("frame_size", fn.unwind->stack_frame_size);
+      jw.FieldUint("prolog_size", fn.unwind->prolog_size);
+      if (fn.unwind->handler_rva != 0) {
+        jw.FieldHex32("handler_rva", fn.unwind->handler_rva);
+      }
+      jw.Key("saved_regs");
+      jw.BeginArray();
+      for (const auto& r : fn.unwind->saved_regs) {
+        jw.String(r);
+      }
+      jw.EndArray();
+      jw.EndObject();
+    }
+
+    if (!vtable_slots.empty()) {
+      jw.Key("vtable_slots");
+      jw.BeginArray();
+      for (const auto& s : vtable_slots) {
+        jw.String(s);
+      }
+      jw.EndArray();
+    }
+
+    jw.FieldUint("incoming_total", fn.incoming.size());
+    jw.Key("incoming");
+    jw.BeginArray();
+    for (size_t i = 0; i < xcap; ++i) {
+      const auto& inc = fn.incoming[i];
+      jw.BeginObject();
+      jw.FieldHex32("from_rva", inc.from_rva);
+      jw.Field("type", analysis::XrefTypeName(inc.type));
+      jw.Field("func", FormatXrefOrigin(idx, inc));
+      if (inc.type == analysis::XrefType::kCall ||
+          inc.type == analysis::XrefType::kJump) {
+        const auto cargs = analysis::ExtractCallArgs(ctx, inc.from_rva);
+        if (!cargs.Empty()) {
+          jw.Key("args");
+          jw.BeginObject();
+          if (!cargs.rcx.empty()) jw.Field("rcx", cargs.rcx);
+          if (!cargs.rdx.empty()) jw.Field("rdx", cargs.rdx);
+          if (!cargs.r8.empty()) jw.Field("r8", cargs.r8);
+          if (!cargs.r9.empty()) jw.Field("r9", cargs.r9);
+          jw.EndObject();
+        }
+      }
+      jw.EndObject();
+    }
+    jw.EndArray();
+
+    jw.Key("callees");
+    jw.BeginArray();
+    for (uint32_t c : fn.callees) {
+      jw.String(base::FormatRva(c));
+    }
+    jw.EndArray();
+
+    jw.Key("imports");
+    jw.BeginArray();
+    for (const auto& imp : fn.imports) {
+      jw.String(imp);
+    }
+    jw.EndArray();
+
+    jw.Key("vtables");
+    jw.BeginArray();
+    for (const auto& [vrva, vname] : fn.vtables) {
+      jw.BeginObject();
+      jw.FieldHex32("rva", vrva);
+      jw.Field("name", vname);
+      jw.EndObject();
+    }
+    jw.EndArray();
+
+    jw.Key("strings");
+    jw.BeginArray();
+    for (const auto& [srva, stext] : fn.strings) {
+      jw.BeginObject();
+      jw.FieldHex32("rva", srva);
+      jw.Field("text", stext);
+      jw.EndObject();
+    }
+    jw.EndArray();
+
+    jw.FieldBool("disasm_truncated", dis.truncated);
+    jw.Key("instructions");
+    jw.BeginArray();
+    for (const auto& ins : dis.instructions) {
+      jw.BeginObject();
+      jw.FieldHex32("rva", ins.rva);
+      if (ins.is_branch_target) {
+        jw.FieldBool("branch_target", true);
+      }
+      jw.Field("text", ins.text);
+      if (ins.target_rva.has_value()) {
+        jw.FieldHex32("target_rva", *ins.target_rva);
+      }
+      if (!ins.comment.empty()) {
+        jw.Field("comment", ins.comment);
+      }
+      jw.EndObject();
+    }
+    jw.EndArray();
+
+    if (!dis.jump_tables.empty()) {
+      jw.Key("jump_tables");
+      jw.BeginArray();
+      for (const auto& jt : dis.jump_tables) {
+        jw.BeginObject();
+        jw.FieldHex32("jmp_rva", jt.jmp_rva);
+        jw.FieldHex32("table_rva", jt.table_rva);
+        jw.Key("targets");
+        jw.BeginArray();
+        for (uint32_t t : jt.targets) {
+          jw.String(base::FormatRva(t));
+        }
+        jw.EndArray();
+        jw.EndObject();
+      }
+      jw.EndArray();
+    }
+
+    jw.EndObject();
+    out << jw.TakeString();
+    return 0;
+  }
+
+  // Compact text bundle.
+  out << "=== Context sub_" << base::FormatRva(fn.begin_rva).substr(2) << " ["
+      << base::FormatRva(fn.begin_rva) << " .. " << base::FormatRva(fn.end_rva)
+      << "] ===\n";
+  if (!vtable_slots.empty()) {
+    out << "VTable Slots: ";
+    for (size_t i = 0; i < vtable_slots.size(); ++i) {
+      if (i > 0) out << ", ";
+      out << vtable_slots[i];
+    }
+    out << "\n";
+  }
+  out << "Incoming (" << fn.incoming.size() << ", showing " << xcap << "):\n";
+  for (size_t i = 0; i < xcap; ++i) {
+    const auto& inc = fn.incoming[i];
+    out << "  [" << analysis::XrefTypeName(inc.type) << "] "
+        << base::FormatRva(inc.from_rva) << " in "
+        << FormatXrefOrigin(idx, inc);
+    if (inc.type == analysis::XrefType::kCall ||
+        inc.type == analysis::XrefType::kJump) {
+      const auto cargs = analysis::ExtractCallArgs(ctx, inc.from_rva);
+      if (!cargs.Empty()) {
+        out << "  (" << cargs.FormatCompact() << ")";
+      }
+    }
+    out << "\n";
+  }
+  if (!fn.strings.empty()) {
+    out << "Strings (" << fn.strings.size() << "):\n";
+    for (const auto& [srva, stext] : fn.strings) {
+      out << "  " << base::FormatRva(srva) << "  \"" << EscapeInline(stext)
+          << "\"\n";
+    }
+  }
+  out << "\nDisasm (" << dis.instructions.size() << " insns"
+      << (dis.truncated ? ", truncated" : "") << "):\n";
+  for (const auto& ins : dis.instructions) {
+    if (ins.is_branch_target) {
+      out << "loc_" << base::FormatRva(ins.rva).substr(2) << ":\n";
+    }
+    out << "  " << base::FormatRva(ins.rva) << "  " << std::left
+        << std::setw(42) << ins.text;
+    if (!ins.comment.empty()) {
+      out << " ; " << ins.comment;
+    }
+    out << "\n";
+  }
+  return 0;
+}
+
+int CmdLayout(Session& session, const ParsedArgs& args, std::ostream& out,
+              std::ostream& err) {
+  if (args.positional.empty()) {
+    err << "error: layout requires <class_name_or_vtable_rva>\n";
+    return 1;
+  }
+
+  std::string warn;
+  session.EnsureIndex(MakeIndexOptions(args), &warn);
+  if (!warn.empty()) {
+    err << "[warn] " << warn << "\n";
+  }
+
+  const auto& idx = session.index();
+  const std::string& query = args.positional[0];
+  const analysis::RttiVtableEntry* target_vt = nullptr;
+
+  if (const auto rva = base::ParseRva(query, session.image().image_base());
+      rva.has_value()) {
+    target_vt = analysis::FindVtableByRva(idx.vtables, *rva);
+  }
+  if (target_vt == nullptr) {
+    // Prefer exact primary vtable (vtable_offset == 0) match, then substring.
+    for (const auto& vt : idx.vtables) {
+      if (base::GlobMatch(query, vt.name, args.icase) &&
+          vt.vtable_offset == 0) {
+        target_vt = &vt;
+        break;
+      }
+    }
+    if (target_vt == nullptr) {
+      for (const auto& vt : idx.vtables) {
+        if (base::ContainsSubstring(vt.name, query, args.icase) &&
+            vt.vtable_offset == 0) {
+          target_vt = &vt;
+          break;
+        }
+      }
+    }
+    if (target_vt == nullptr) {
+      for (const auto& vt : idx.vtables) {
+        if (base::ContainsSubstring(vt.name, query, args.icase)) {
+          target_vt = &vt;
+          break;
+        }
+      }
+    }
+  }
+
+  if (target_vt == nullptr) {
+    err << "error: no RTTI VTable found matching '" << query << "'\n";
+    return 1;
+  }
+
+  const auto ctx = idx.MakeAnnotationContext(session.image());
+  const size_t max_methods = args.count.value_or(64);
+  const auto layout =
+      analysis::AnalyzeClassLayout(ctx, idx.xrefs, *target_vt, max_methods);
+
+  if (args.json) {
+    base::JsonWriter jw(true);
+    jw.BeginObject();
+    jw.Field("class_name", layout.class_name);
+    jw.FieldHex32("vtable_rva", layout.vtable_rva);
+    jw.FieldHex32("vtable_offset", layout.vtable_offset);
+    jw.FieldUint("analyzed_methods", layout.analyzed_methods.size());
+
+    jw.Key("base_classes");
+    jw.BeginArray();
+    for (const auto& b : layout.base_classes) {
+      jw.BeginObject();
+      jw.Field("name", b.name);
+      jw.FieldInt("mdisp", b.mdisp);
+      jw.FieldInt("pdisp", b.pdisp);
+      jw.FieldInt("vdisp", b.vdisp);
+      jw.EndObject();
+    }
+    jw.EndArray();
+
+    jw.Key("constructors");
+    jw.BeginArray();
+    for (uint32_t c : layout.constructors) {
+      jw.String(base::FormatRva(c));
+    }
+    jw.EndArray();
+
+    jw.Key("fields");
+    jw.BeginArray();
+    for (const auto& f : layout.fields) {
+      jw.BeginObject();
+      jw.FieldHex32("offset", static_cast<uint32_t>(f.offset));
+      jw.FieldUint("size", f.size);
+      jw.Field("type", InferFieldTypeName(f));
+      jw.FieldBool("read", f.is_read);
+      jw.FieldBool("write", f.is_write);
+      jw.FieldBool("subobject", f.is_subobject);
+      jw.Key("methods");
+      jw.BeginArray();
+      for (uint32_t m : f.methods) {
+        jw.String(base::FormatRva(m));
+      }
+      jw.EndArray();
+      jw.EndObject();
+    }
+    jw.EndArray();
+    jw.EndObject();
+    out << jw.TakeString();
+    return 0;
+  }
+
+  out << "Class Layout: " << layout.class_name
+      << "  (VTable=" << base::FormatRva(layout.vtable_rva)
+      << ", analyzed_methods=" << layout.analyzed_methods.size() << ")\n";
+  if (!layout.base_classes.empty()) {
+    out << "  Bases:\n";
+    for (const auto& bc : layout.base_classes) {
+      out << "    +0x" << std::hex << std::uppercase << std::setw(4)
+          << std::setfill('0') << bc.mdisp << std::dec << std::setfill(' ')
+          << "  " << bc.name << "\n";
+    }
+  }
+  if (!layout.constructors.empty()) {
+    out << "  Constructors/VTable-Writers (" << layout.constructors.size()
+        << "): ";
+    for (size_t i = 0; i < std::min<size_t>(layout.constructors.size(), 8);
+         ++i) {
+      if (i > 0) out << ", ";
+      out << "sub_" << base::FormatRva(layout.constructors[i]).substr(2);
+    }
+    out << "\n";
+  }
+
+  out << "  Fields (" << layout.fields.size() << "):\n";
+  for (const auto& f : layout.fields) {
+    std::string rw;
+    if (f.is_read) rw.push_back('R');
+    if (f.is_write) rw.push_back('W');
+    if (f.is_subobject) rw.append(rw.empty() ? "ADDR" : "/ADDR");
+    if (rw.empty()) rw = "-";
+    char line[160];
+    std::snprintf(line, sizeof(line), "    +0x%04X  %2uB  %-14s  %-7s",
+                  static_cast<unsigned>(f.offset),
+                  static_cast<unsigned>(f.size), InferFieldTypeName(f),
+                  rw.c_str());
+    out << line;
+    if (!f.methods.empty()) {
+      out << "  // ";
+      for (size_t i = 0; i < f.methods.size(); ++i) {
+        if (i > 0) out << ", ";
+        out << "sub_" << base::FormatRva(f.methods[i]).substr(2);
+      }
+    }
+    out << "\n";
+  }
+  return 0;
+}
+
+int CmdDiff(Session& session, const ParsedArgs& args, std::ostream& out,
+            std::ostream& err) {
+  if (args.positional.empty()) {
+    err << "error: diff requires <new_exe>\n";
+    return 1;
+  }
+
+  std::string open_err;
+  auto new_session = Session::Open(args.positional[0], &open_err);
+  if (!new_session.has_value()) {
+    err << "error: failed to open second binary: " << open_err << "\n";
+    return 1;
+  }
+
+  std::string warn1;
+  std::string warn2;
+  const auto opts = MakeIndexOptions(args);
+  session.EnsureIndex(opts, &warn1);
+  new_session->EnsureIndex(opts, &warn2);
+  if (!warn1.empty()) err << "[warn] " << warn1 << "\n";
+  if (!warn2.empty()) err << "[warn] " << warn2 << "\n";
+
+  const auto& old_idx = session.index();
+  const auto& new_idx = new_session->index();
+  const auto diff = analysis::DiffIndices(old_idx.vtables, new_idx.vtables,
+                                          old_idx.strings, new_idx.strings);
+
+  const size_t cap = (args.limit == 0) ? 1000000 : args.limit;
+
+  if (args.json) {
+    base::JsonWriter jw(true);
+    jw.BeginObject();
+    jw.Field("old_exe", session.target_path());
+    jw.Field("new_exe", new_session->target_path());
+    jw.FieldUint("old_vtables", diff.old_vtables_total);
+    jw.FieldUint("new_vtables", diff.new_vtables_total);
+    jw.FieldUint("added_vtables_count", diff.added_vtables.size());
+    jw.FieldUint("removed_vtables_count", diff.removed_vtables.size());
+    jw.FieldUint("changed_slot_vtables_count", diff.changed_slot_vtables.size());
+    jw.FieldUint("added_strings_count", diff.added_strings.size());
+    jw.FieldUint("removed_strings_count", diff.removed_strings.size());
+
+    auto write_vt_list = [&](const char* key,
+                             const std::vector<analysis::VtableDiffEntry>& v) {
+      const auto [s, e] = SliceWindow(v.size(), args.offset, args.limit);
+      jw.Key(key);
+      jw.BeginArray();
+      for (size_t i = s; i < e; ++i) {
+        const auto& item = v[i];
+        jw.BeginObject();
+        jw.Field("name", item.name);
+        jw.FieldHex32("vtable_offset", item.vtable_offset);
+        if (item.old_vtable_rva != 0)
+          jw.FieldHex32("old_vtable_rva", item.old_vtable_rva);
+        if (item.new_vtable_rva != 0)
+          jw.FieldHex32("new_vtable_rva", item.new_vtable_rva);
+        jw.FieldUint("old_slots", item.old_slot_count);
+        jw.FieldUint("new_slots", item.new_slot_count);
+        jw.EndObject();
+      }
+      jw.EndArray();
+    };
+    write_vt_list("changed_slot_vtables", diff.changed_slot_vtables);
+    write_vt_list("added_vtables", diff.added_vtables);
+    write_vt_list("removed_vtables", diff.removed_vtables);
+
+    auto write_str_list = [&](const char* key,
+                              const std::vector<std::string>& v) {
+      const auto [s, e] = SliceWindow(v.size(), args.offset, args.limit);
+      jw.Key(key);
+      jw.BeginArray();
+      for (size_t i = s; i < e; ++i) {
+        jw.String(v[i]);
+      }
+      jw.EndArray();
+    };
+    write_str_list("added_strings", diff.added_strings);
+    write_str_list("removed_strings", diff.removed_strings);
+
+    jw.EndObject();
+    out << jw.TakeString();
+    return 0;
+  }
+
+  out << "Diff:\n"
+      << "  Old: " << session.target_path() << " (vtables="
+      << diff.old_vtables_total << ", strings=" << diff.old_strings_total
+      << ")\n"
+      << "  New: " << new_session->target_path() << " (vtables="
+      << diff.new_vtables_total << ", strings=" << diff.new_strings_total
+      << ")\n\n";
+
+  out << "Changed VTable Slot Counts (" << diff.changed_slot_vtables.size()
+      << "):\n";
+  for (size_t i = 0; i < std::min(diff.changed_slot_vtables.size(), cap); ++i) {
+    const auto& v = diff.changed_slot_vtables[i];
+    out << "  " << v.name;
+    if (v.vtable_offset != 0) {
+      out << " [+0x" << std::hex << std::uppercase << v.vtable_offset
+          << std::dec << "]";
+    }
+    out << "  slots: " << v.old_slot_count << " -> " << v.new_slot_count
+        << "  (" << base::FormatRva(v.old_vtable_rva) << " -> "
+        << base::FormatRva(v.new_vtable_rva) << ")\n";
+  }
+
+  out << "\nAdded VTables (" << diff.added_vtables.size() << "):\n";
+  for (size_t i = 0; i < std::min(diff.added_vtables.size(), cap); ++i) {
+    const auto& v = diff.added_vtables[i];
+    out << "  + " << v.name << "  (" << base::FormatRva(v.new_vtable_rva)
+        << ", slots=" << v.new_slot_count << ")\n";
+  }
+
+  out << "\nRemoved VTables (" << diff.removed_vtables.size() << "):\n";
+  for (size_t i = 0; i < std::min(diff.removed_vtables.size(), cap); ++i) {
+    const auto& v = diff.removed_vtables[i];
+    out << "  - " << v.name << "  (" << base::FormatRva(v.old_vtable_rva)
+        << ", slots=" << v.old_slot_count << ")\n";
+  }
+
+  out << "\nAdded Strings (" << diff.added_strings.size() << "):\n";
+  for (size_t i = 0; i < std::min(diff.added_strings.size(), cap); ++i) {
+    out << "  + \"" << EscapeInline(diff.added_strings[i]) << "\"\n";
+  }
+
+  out << "\nRemoved Strings (" << diff.removed_strings.size() << "):\n";
+  for (size_t i = 0; i < std::min(diff.removed_strings.size(), cap); ++i) {
+    out << "  - \"" << EscapeInline(diff.removed_strings[i]) << "\"\n";
+  }
+  return 0;
+}
+
 }  // namespace
 
 std::optional<Session> Session::Open(std::string_view target_exe_path,
@@ -1035,6 +1701,15 @@ int ExecuteCommand(Session& session, const ParsedArgs& args, std::ostream& out,
   }
   if (args.command == "disasm" || args.command == "dis") {
     return CmdDisasm(session, args, out, err);
+  }
+  if (args.command == "context" || args.command == "ctx") {
+    return CmdContext(session, args, out, err);
+  }
+  if (args.command == "layout") {
+    return CmdLayout(session, args, out, err);
+  }
+  if (args.command == "diff") {
+    return CmdDiff(session, args, out, err);
   }
   if (args.command == "find" || args.command == "sig") {
     return CmdFind(session, args, out, err);

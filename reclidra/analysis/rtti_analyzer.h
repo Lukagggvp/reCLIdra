@@ -10,6 +10,14 @@
 
 namespace reclidra::analysis {
 
+struct RttiBaseClass {
+  std::string name;
+  int32_t mdisp = 0;
+  int32_t pdisp = -1;
+  int32_t vdisp = 0;
+  uint32_t num_contained_bases = 0;
+};
+
 struct RttiVtableEntry {
   std::string name;
   std::string mangled_name;
@@ -18,7 +26,7 @@ struct RttiVtableEntry {
   uint32_t vtable_rva = 0;
   uint32_t vtable_offset = 0;
   uint32_t slot_count = 0;
-  std::vector<std::string> base_classes;
+  std::vector<RttiBaseClass> base_classes;
 };
 
 // Converts an MSVC RTTI decorated name (e.g. ".?AVFoo@Bar@@") into a readable
