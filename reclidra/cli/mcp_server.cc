@@ -108,6 +108,7 @@ void HandleToolsList(std::ostream& out, const base::JsonValue* id) {
       {{"pattern", "string", "Class name substring or glob (*)"},
        {"base", "string", "Filter by base class name in hierarchy"},
        {"exclude", "string", "Comma-separated exclude globs"},
+       {"primary_only", "boolean", "Only primary VTables (vtable_offset == 0)"},
        {"icase", "boolean", "Case-insensitive"},
        {"slots", "boolean", "Preview VTable slots"},
        {"count", "integer", "Max preview slots"},
@@ -263,6 +264,9 @@ void HandleToolsCall(Session& session, const ParsedArgs& startup_args,
   }
   if (const auto v = arg_obj->GetBool("args"); v.has_value()) {
     cmd.show_args = *v;
+  }
+  if (const auto v = arg_obj->GetBool("primary_only"); v.has_value()) {
+    cmd.primary_only = *v;
   }
   if (const auto v = arg_obj->GetInt("limit"); v.has_value() && *v >= 0) {
     cmd.limit = static_cast<size_t>(*v);

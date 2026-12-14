@@ -11,6 +11,167 @@
 namespace reclidra::analysis {
 namespace {
 
+[[nodiscard]] ZydisRegister CanonicalGpr64(ZydisRegister reg) noexcept {
+  if (reg == ZYDIS_REGISTER_NONE) {
+    return ZYDIS_REGISTER_NONE;
+  }
+  const ZydisRegister enc =
+      ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, reg);
+  return enc != ZYDIS_REGISTER_NONE ? enc : reg;
+}
+
+// Performs a register-tracked backward slice from a `mov [rip+slot], reg` write
+// site, following `mov` and `cmovcc` instructions to recover all executable
+// function pointer targets (e.g. both DX11 and OpenGL branches of a `cmovnz`).
+void CollectSlotWriteTargets(const AnnotationContext& ctx, uint32_t write_rva,
+                             uint32_t fn_begin_rva,
+                             std::unordered_set<uint32_t>* seen_targets,
+                             std::vector<uint32_t>* out_targets) {
+  if (ctx.image == nullptr || write_rva < fn_begin_rva) {
+    return;
+  }
+
+  ZydisDecoder decoder;
+  ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+  ZydisDecoderContext dctx;
+
+  struct Step {
+    uint32_t rva = 0;
+    ZydisDecodedInstruction insn{};
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
+  };
+  std::vector<Step> window;
+  window.reserve(64);
+
+  auto decode_window = [&](uint32_t start_rva) -> bool {
+    window.clear();
+    if (write_rva < start_rva) {
+      return false;
+    }
+    const uint32_t span = write_rva - start_rva;
+    if (span > 65536U) {
+      return false;
+    }
+    const auto code = ctx.image->SliceAtRva(start_rva, span + 16U);
+    if (code.empty()) {
+      return false;
+    }
+    size_t off = 0;
+    while (off < code.size()) {
+      const uint32_t cur_rva = start_rva + static_cast<uint32_t>(off);
+      if (cur_rva > write_rva) {
+        return false;
+      }
+      Step st;
+      st.rva = cur_rva;
+      if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(
+              &decoder, &dctx, code.data() + off, code.size() - off,
+              &st.insn))) {
+        ++off;
+        continue;
+      }
+      if (!ZYAN_SUCCESS(ZydisDecoderDecodeOperands(
+              &decoder, &dctx, &st.insn, st.ops,
+              st.insn.operand_count_visible))) {
+        off += st.insn.length;
+        continue;
+      }
+      off += st.insn.length;
+      if (window.size() >= 64) {
+        window.erase(window.begin());
+      }
+      window.push_back(st);
+      if (cur_rva == write_rva) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  bool found_write = false;
+  if (fn_begin_rva < write_rva) {
+    found_write = decode_window(fn_begin_rva);
+  } else {
+    // Leaf / no-.pdata writer: resync decoding from ~128B before `write_rva`.
+    const uint32_t base = write_rva > 128U ? (write_rva - 128U) : 0U;
+    for (uint32_t delta = 0; delta < 16U && base + delta < write_rva; ++delta) {
+      if (decode_window(base + delta)) {
+        found_write = true;
+        break;
+      }
+    }
+  }
+  if (!found_write || window.empty()) {
+    return;
+  }
+
+  const auto& wr = window.back();
+  if (wr.insn.operand_count_visible < 2 ||
+      wr.ops[1].type != ZYDIS_OPERAND_TYPE_REGISTER) {
+    return;
+  }
+
+  std::unordered_set<ZydisRegister> live_regs;
+  const ZydisRegister init_reg = CanonicalGpr64(wr.ops[1].reg.value);
+  if (init_reg == ZYDIS_REGISTER_NONE) {
+    return;
+  }
+  live_regs.insert(init_reg);
+
+  for (size_t i = window.size() - 1; i-- > 0 && !live_regs.empty();) {
+    const auto& st = window[i];
+    if (st.insn.mnemonic == ZYDIS_MNEMONIC_CALL ||
+        st.insn.meta.category == ZYDIS_CATEGORY_RET ||
+        st.insn.meta.category == ZYDIS_CATEGORY_UNCOND_BR) {
+      break;
+    }
+    if (st.insn.operand_count_visible < 2 ||
+        st.ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER) {
+      continue;
+    }
+    const ZydisRegister dst = CanonicalGpr64(st.ops[0].reg.value);
+    if (live_regs.count(dst) == 0) {
+      continue;
+    }
+
+    if (st.insn.mnemonic == ZYDIS_MNEMONIC_LEA &&
+        st.ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+        st.ops[1].mem.base == ZYDIS_REGISTER_RIP) {
+      ZyanU64 target_va = 0;
+      if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(
+              &st.insn, &st.ops[1], ctx.image->image_base() + st.rva,
+              &target_va))) {
+        if (const auto target_rva = ctx.image->VaToRva(target_va);
+            target_rva.has_value()) {
+          const auto* sec = ctx.image->FindSectionByRva(*target_rva);
+          if (sec != nullptr && sec->IsExecutable() &&
+              seen_targets->insert(*target_rva).second) {
+            out_targets->push_back(*target_rva);
+          }
+        }
+      }
+      live_regs.erase(dst);
+    } else if (st.insn.meta.category == ZYDIS_CATEGORY_CMOV) {
+      // Keep `dst` live (false branch) and also track `src` (true branch).
+      if (st.ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+        const ZydisRegister src = CanonicalGpr64(st.ops[1].reg.value);
+        if (src != ZYDIS_REGISTER_NONE) {
+          live_regs.insert(src);
+        }
+      }
+    } else if (st.insn.mnemonic == ZYDIS_MNEMONIC_MOV &&
+               st.ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+      live_regs.erase(dst);
+      const ZydisRegister src = CanonicalGpr64(st.ops[1].reg.value);
+      if (src != ZYDIS_REGISTER_NONE) {
+        live_regs.insert(src);
+      }
+    } else if ((st.ops[0].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) != 0) {
+      live_regs.erase(dst);
+    }
+  }
+}
+
 [[nodiscard]] XrefType ClassifyInstructionXref(
     const ZydisDecodedInstruction& insn,
     const ZydisDecodedOperand& op) noexcept {
@@ -429,8 +590,9 @@ FunctionSummary AnalyzeFunction(const AnnotationContext& ctx,
                 }
               }
             }
-            // Collect unique writer functions from the XREF index.
+            // Collect unique writer functions and resolved target pointers.
             std::unordered_set<uint32_t> seen_writers;
+            std::unordered_set<uint32_t> seen_targets;
             for (const auto& wref : FindXrefsTo(xrefs, t)) {
               if (wref.type != XrefType::kWrite) {
                 continue;
@@ -444,6 +606,8 @@ FunctionSummary AnalyzeFunction(const AnnotationContext& ctx,
               if (seen_writers.insert(writer_rva).second) {
                 icall.writer_funcs.push_back(writer_rva);
               }
+              CollectSlotWriteTargets(ctx, wref.from_rva, writer_rva,
+                                      &seen_targets, &icall.writer_targets);
             }
             summary.indirect_calls.push_back(std::move(icall));
           }

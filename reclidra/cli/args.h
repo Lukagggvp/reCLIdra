@@ -22,6 +22,7 @@ struct ParsedArgs {
   bool show_xrefs = false;
   bool show_slots = false;
   bool show_args = false;
+  bool primary_only = false;
   bool help = false;
 
   size_t limit = 50;

@@ -38,6 +38,7 @@ struct IndirectCallRef {
   std::string section;
   uint32_t initial_target_rva = 0;
   std::vector<uint32_t> writer_funcs;
+  std::vector<uint32_t> writer_targets;
 };
 
 struct FunctionSummary {

@@ -65,6 +65,8 @@ namespace {
       out.show_slots = true;
     } else if (tok == "--args" || tok == "-a") {
       out.show_args = true;
+    } else if (tok == "--primary-only") {
+      out.primary_only = true;
     } else if (tok == "--limit" || tok == "-n") {
       if (i + 1 >= tokens.size()) {
         return fail("Missing value for " + tok);
@@ -300,6 +302,7 @@ std::string UsageText() {
       "  --type, -t <kind>                XREF filter: all|call|jmp|read|write|lea|data|ptr\n"
       "  --base <ClassName>               Filter RTTI classes inheriting from base class (rtti)\n"
       "  --exclude <glob1,glob2>          Exclude RTTI classes matching comma-separated globs (rtti)\n"
+      "  --primary-only                   Show only primary VTables (vtable_offset == 0) (rtti)\n"
       "  --depth, -d <N>                  Max recursion depth for callgraph (default: 2)\n"
       "  --min-size <B>                   Min function size in bytes for callgraph callees (default: 0)\n"
       "  --section <name>                 Section filter for find (default: exec, * = all)\n"

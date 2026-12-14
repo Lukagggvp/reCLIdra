@@ -432,6 +432,9 @@ int CmdRtti(Session& session, const ParsedArgs& args, std::ostream& out,
 
   const auto& idx = session.index();
   auto matches_filters = [&](const analysis::RttiVtableEntry& vt) -> bool {
+    if (args.primary_only && vt.vtable_offset != 0) {
+      return false;
+    }
     if (!args.base_filter.empty()) {
       bool has_base = false;
       for (const auto& b : vt.base_classes) {
@@ -856,6 +859,14 @@ int CmdFunc(Session& session, const ParsedArgs& args, std::ostream& out,
         jw.String(base::FormatRva(w));
       }
       jw.EndArray();
+      if (!ic.writer_targets.empty()) {
+        jw.Key("writer_targets");
+        jw.BeginArray();
+        for (uint32_t wt : ic.writer_targets) {
+          jw.String(base::FormatRva(wt));
+        }
+        jw.EndArray();
+      }
       jw.EndObject();
     }
     jw.EndArray();
@@ -947,14 +958,27 @@ int CmdFunc(Session& session, const ParsedArgs& args, std::ostream& out,
         out << " [" << ic.section << "]";
       }
       if (ic.initial_target_rva != 0) {
-        out << "  init=" << base::FormatRva(ic.initial_target_rva);
+        out << "  init=" << FormatRvaLabel(ic.initial_target_rva, &session.symbols())
+            << " (" << base::FormatRva(ic.initial_target_rva) << ")";
+      }
+      if (!ic.writer_targets.empty()) {
+        out << "  targets=[";
+        const size_t tcap = std::min<size_t>(ic.writer_targets.size(), 6);
+        for (size_t t = 0; t < tcap; ++t) {
+          if (t > 0) out << ", ";
+          out << FormatRvaLabel(ic.writer_targets[t], &session.symbols());
+        }
+        if (ic.writer_targets.size() > tcap) {
+          out << ", ...";
+        }
+        out << "]";
       }
       if (!ic.writer_funcs.empty()) {
         out << "  writers=[";
         const size_t wcap = std::min<size_t>(ic.writer_funcs.size(), 6);
         for (size_t w = 0; w < wcap; ++w) {
           if (w > 0) out << ", ";
-          out << "sub_" << base::FormatRva(ic.writer_funcs[w]).substr(2);
+          out << FormatRvaLabel(ic.writer_funcs[w], &session.symbols());
         }
         if (ic.writer_funcs.size() > wcap) {
           out << ", ...";
@@ -1382,6 +1406,14 @@ int CmdContext(Session& session, const ParsedArgs& args, std::ostream& out,
         jw.String(base::FormatRva(w));
       }
       jw.EndArray();
+      if (!ic.writer_targets.empty()) {
+        jw.Key("writer_targets");
+        jw.BeginArray();
+        for (uint32_t wt : ic.writer_targets) {
+          jw.String(base::FormatRva(wt));
+        }
+        jw.EndArray();
+      }
       jw.EndObject();
     }
     jw.EndArray();
@@ -1501,14 +1533,27 @@ int CmdContext(Session& session, const ParsedArgs& args, std::ostream& out,
         out << " [" << ic.section << "]";
       }
       if (ic.initial_target_rva != 0) {
-        out << "  init=" << base::FormatRva(ic.initial_target_rva);
+        out << "  init=" << FormatRvaLabel(ic.initial_target_rva, &session.symbols())
+            << " (" << base::FormatRva(ic.initial_target_rva) << ")";
+      }
+      if (!ic.writer_targets.empty()) {
+        out << "  targets=[";
+        const size_t tcap = std::min<size_t>(ic.writer_targets.size(), 6);
+        for (size_t t = 0; t < tcap; ++t) {
+          if (t > 0) out << ", ";
+          out << FormatRvaLabel(ic.writer_targets[t], &session.symbols());
+        }
+        if (ic.writer_targets.size() > tcap) {
+          out << ", ...";
+        }
+        out << "]";
       }
       if (!ic.writer_funcs.empty()) {
         out << "  writers=[";
         const size_t wcap = std::min<size_t>(ic.writer_funcs.size(), 6);
         for (size_t w = 0; w < wcap; ++w) {
           if (w > 0) out << ", ";
-          out << "sub_" << base::FormatRva(ic.writer_funcs[w]).substr(2);
+          out << FormatRvaLabel(ic.writer_funcs[w], &session.symbols());
         }
         if (ic.writer_funcs.size() > wcap) {
           out << ", ...";
