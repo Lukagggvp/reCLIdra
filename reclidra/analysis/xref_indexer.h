@@ -33,6 +33,13 @@ struct XrefRecord {
   uint8_t padding[3] = {};
 };
 
+struct IndirectCallRef {
+  uint32_t slot_rva = 0;
+  std::string section;
+  uint32_t initial_target_rva = 0;
+  std::vector<uint32_t> writer_funcs;
+};
+
 struct FunctionSummary {
   uint32_t begin_rva = 0;
   uint32_t end_rva = 0;
@@ -42,6 +49,7 @@ struct FunctionSummary {
   std::optional<pe::UnwindSummary> unwind;
   std::vector<XrefRecord> incoming;
   std::vector<uint32_t> callees;
+  std::vector<IndirectCallRef> indirect_calls;
   std::vector<std::string> imports;
   std::vector<std::pair<uint32_t, std::string>> strings;
   std::vector<std::pair<uint32_t, std::string>> vtables;

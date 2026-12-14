@@ -593,6 +593,12 @@ const pe::ImportEntry* ResolveIatThunk(const AnnotationContext& ctx,
 
 std::string AnnotateTargetRva(const AnnotationContext& ctx,
                               uint32_t target_rva) {
+  if (ctx.user_symbols != nullptr) {
+    if (const auto it = ctx.user_symbols->find(target_rva);
+        it != ctx.user_symbols->end()) {
+      return "sym: " + it->second;
+    }
+  }
   if (ctx.imports != nullptr) {
     if (const auto* imp = ctx.imports->FindByIatRva(target_rva);
         imp != nullptr) {

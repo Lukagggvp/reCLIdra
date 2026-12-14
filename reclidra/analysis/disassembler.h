@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "reclidra/analysis/rtti_analyzer.h"
@@ -23,6 +24,7 @@ struct AnnotationContext {
   const std::vector<pe::ExportEntry>* exports = nullptr;
   const std::vector<StringEntry>* strings = nullptr;
   const std::vector<RttiVtableEntry>* vtables = nullptr;
+  const std::unordered_map<uint32_t, std::string>* user_symbols = nullptr;
 };
 
 struct DisasmInstruction {

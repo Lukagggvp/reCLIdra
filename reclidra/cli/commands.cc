@@ -7,8 +7,10 @@
 #include <vector>
 
 #include "reclidra/analysis/call_args.h"
+#include "reclidra/analysis/call_graph.h"
 #include "reclidra/analysis/class_layout.h"
 #include "reclidra/analysis/disassembler.h"
+#include "reclidra/analysis/function_signature.h"
 #include "reclidra/analysis/index_diff.h"
 #include "reclidra/analysis/pattern_scanner.h"
 #include "reclidra/analysis/rtti_analyzer.h"
@@ -17,6 +19,7 @@
 #include "reclidra/base/glob.h"
 #include "reclidra/base/hex.h"
 #include "reclidra/base/json_writer.h"
+#include "reclidra/cache/symbol_store.h"
 #include "reclidra/pe/exports.h"
 
 namespace reclidra::cli {
@@ -30,20 +33,33 @@ namespace {
   };
 }
 
-[[nodiscard]] std::string FormatFuncLabel(const pe::PdataTable& pdata,
-                                          uint32_t func_idx) {
+[[nodiscard]] std::string FormatRvaLabel(
+    uint32_t rva,
+    const std::unordered_map<uint32_t, std::string>* symbols = nullptr) {
+  if (symbols != nullptr) {
+    if (const auto it = symbols->find(rva); it != symbols->end()) {
+      return it->second;
+    }
+  }
+  return "sub_" + base::FormatRva(rva).substr(2);
+}
+
+[[nodiscard]] std::string FormatFuncLabel(
+    const pe::PdataTable& pdata, uint32_t func_idx,
+    const std::unordered_map<uint32_t, std::string>* symbols = nullptr) {
   if (func_idx == analysis::kNoFunction ||
       func_idx >= pdata.functions().size()) {
     return "<none>";
   }
-  return "sub_" + base::FormatRva(pdata.functions()[func_idx].begin_rva).substr(2);
+  return FormatRvaLabel(pdata.functions()[func_idx].begin_rva, symbols);
 }
 
-[[nodiscard]] std::string FormatXrefOrigin(const cache::BinaryIndex& idx,
-                                           const analysis::XrefRecord& ref) {
+[[nodiscard]] std::string FormatXrefOrigin(
+    const cache::BinaryIndex& idx, const analysis::XrefRecord& ref,
+    const std::unordered_map<uint32_t, std::string>* symbols = nullptr) {
   if (ref.from_func_idx != analysis::kNoFunction &&
       ref.from_func_idx < idx.pdata.functions().size()) {
-    return FormatFuncLabel(idx.pdata, ref.from_func_idx);
+    return FormatFuncLabel(idx.pdata, ref.from_func_idx, symbols);
   }
   if (ref.type == analysis::XrefType::kPointer && !idx.vtables.empty()) {
     auto it = std::upper_bound(
@@ -62,6 +78,48 @@ namespace {
     }
   }
   return "<none>";
+}
+
+void WriteListPaginationStatus(base::JsonWriter& jw, size_t total, size_t end,
+                               size_t limit) {
+  const bool partial = (end < total);
+  jw.Field("status", partial ? "partial" : "complete");
+  if (partial) {
+    jw.Key("next_call");
+    jw.BeginObject();
+    jw.FieldUint("offset", end);
+    jw.FieldUint("limit", limit);
+    jw.EndObject();
+  }
+}
+
+void WriteDisasmPaginationStatus(base::JsonWriter& jw,
+                                 const analysis::DisasmResult& res,
+                                 size_t next_count) {
+  const bool partial = res.truncated && !res.instructions.empty();
+  jw.Field("status", partial ? "partial" : "complete");
+  if (partial) {
+    const auto& last = res.instructions.back();
+    const uint32_t next_rva = last.rva + last.length;
+    jw.Key("next_call");
+    jw.BeginObject();
+    jw.Field("command", "disasm");
+    jw.FieldHex32("rva", next_rva);
+    jw.FieldUint("count", next_count);
+    jw.EndObject();
+  }
+}
+
+[[nodiscard]] bool CallGraphHasTruncation(const analysis::CallGraphNode& node) {
+  if (node.truncated_by_depth || node.truncated_by_limit) {
+    return true;
+  }
+  for (const auto& ch : node.children) {
+    if (CallGraphHasTruncation(ch)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 [[nodiscard]] std::string EscapeInline(std::string_view text,
@@ -298,6 +356,7 @@ int CmdStr(Session& session, const ParsedArgs& args, std::ostream& out,
     jw.FieldUint("total", matches.size());
     jw.FieldUint("offset", start);
     jw.FieldUint("shown", end - start);
+    WriteListPaginationStatus(jw, matches.size(), end, args.limit);
     jw.Key("matches");
     jw.BeginArray();
     for (size_t i = start; i < end; ++i) {
@@ -316,7 +375,7 @@ int CmdStr(Session& session, const ParsedArgs& args, std::ostream& out,
           jw.BeginObject();
           jw.FieldHex32("from_rva", refs[k].from_rva);
           jw.Field("type", analysis::XrefTypeName(refs[k].type));
-          jw.Field("func", FormatXrefOrigin(idx, refs[k]));
+          jw.Field("func", FormatXrefOrigin(idx, refs[k], &session.symbols()));
           jw.EndObject();
         }
         jw.EndArray();
@@ -342,7 +401,7 @@ int CmdStr(Session& session, const ParsedArgs& args, std::ostream& out,
       for (size_t k = 0; k < xcap; ++k) {
         out << "      <- [" << analysis::XrefTypeName(refs[k].type) << "] "
             << base::FormatRva(refs[k].from_rva) << " in "
-            << FormatXrefOrigin(idx, refs[k]) << "\n";
+            << FormatXrefOrigin(idx, refs[k], &session.symbols()) << "\n";
       }
       if (refs.size() > xcap) {
         out << "      ... (" << (refs.size() - xcap) << " more xrefs)\n";
@@ -372,9 +431,37 @@ int CmdRtti(Session& session, const ParsedArgs& args, std::ostream& out,
   }
 
   const auto& idx = session.index();
+  auto matches_filters = [&](const analysis::RttiVtableEntry& vt) -> bool {
+    if (!args.base_filter.empty()) {
+      bool has_base = false;
+      for (const auto& b : vt.base_classes) {
+        if (base::GlobMatch(args.base_filter, b.name, args.icase)) {
+          has_base = true;
+          break;
+        }
+      }
+      if (!has_base) {
+        return false;
+      }
+    }
+    for (const auto& ex : args.exclude_globs) {
+      const bool excluded =
+          base::HasGlobWildcards(ex)
+              ? base::GlobMatch(ex, vt.name, args.icase)
+              : base::ContainsSubstring(vt.name, ex, args.icase);
+      if (excluded) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   std::vector<const analysis::RttiVtableEntry*> exact;
   std::vector<const analysis::RttiVtableEntry*> partial;
   for (const auto& vt : idx.vtables) {
+    if (!matches_filters(vt)) {
+      continue;
+    }
     if (use_glob) {
       if (base::GlobMatch(pattern, vt.name, args.icase) ||
           base::GlobMatch(pattern, vt.mangled_name, args.icase)) {
@@ -400,7 +487,7 @@ int CmdRtti(Session& session, const ParsedArgs& args, std::ostream& out,
   matches.insert(matches.end(), partial.begin(), partial.end());
 
   const auto [start, end] = SliceWindow(matches.size(), args.offset, args.limit);
-  const auto ctx = idx.MakeAnnotationContext(session.image());
+  const auto ctx = idx.MakeAnnotationContext(session.image(), &session.symbols());
 
   if (args.json) {
     base::JsonWriter jw(true);
@@ -409,6 +496,7 @@ int CmdRtti(Session& session, const ParsedArgs& args, std::ostream& out,
     jw.FieldUint("total", matches.size());
     jw.FieldUint("offset", start);
     jw.FieldUint("shown", end - start);
+    WriteListPaginationStatus(jw, matches.size(), end, args.limit);
     jw.Key("matches");
     jw.BeginArray();
     for (size_t i = start; i < end; ++i) {
@@ -540,7 +628,7 @@ int CmdSlots(Session& session, const ParsedArgs& args, std::ostream& out,
   }
 
   const auto& idx = session.index();
-  const auto ctx = idx.MakeAnnotationContext(session.image());
+  const auto ctx = idx.MakeAnnotationContext(session.image(), &session.symbols());
   const auto* vt = analysis::FindVtableByRva(idx.vtables, *rva);
   const auto slots = analysis::AnalyzeVtableSlots(ctx, *rva, count);
 
@@ -617,7 +705,7 @@ int CmdXrefs(Session& session, const ParsedArgs& args, std::ostream& out,
 
   const auto [start, end] =
       SliceWindow(filtered.size(), args.offset, args.limit);
-  const auto ctx = idx.MakeAnnotationContext(session.image());
+  const auto ctx = idx.MakeAnnotationContext(session.image(), &session.symbols());
 
   if (args.json) {
     base::JsonWriter jw(true);
@@ -627,6 +715,7 @@ int CmdXrefs(Session& session, const ParsedArgs& args, std::ostream& out,
     jw.FieldUint("total", filtered.size());
     jw.FieldUint("offset", start);
     jw.FieldUint("shown", end - start);
+    WriteListPaginationStatus(jw, filtered.size(), end, args.limit);
     jw.Key("xrefs");
     jw.BeginArray();
     for (size_t i = start; i < end; ++i) {
@@ -634,7 +723,7 @@ int CmdXrefs(Session& session, const ParsedArgs& args, std::ostream& out,
       jw.BeginObject();
       jw.FieldHex32("from_rva", ref.from_rva);
       jw.Field("type", analysis::XrefTypeName(ref.type));
-      jw.Field("func", FormatXrefOrigin(idx, ref));
+      jw.Field("func", FormatXrefOrigin(idx, ref, &session.symbols()));
       if (args.show_args && (ref.type == analysis::XrefType::kCall ||
                              ref.type == analysis::XrefType::kJump)) {
         const auto cargs = analysis::ExtractCallArgs(ctx, ref.from_rva);
@@ -664,7 +753,7 @@ int CmdXrefs(Session& session, const ParsedArgs& args, std::ostream& out,
     std::snprintf(line, sizeof(line), "  [%-5s] %s  in %s",
                   analysis::XrefTypeName(ref.type),
                   base::FormatRva(ref.from_rva).c_str(),
-                  FormatXrefOrigin(idx, ref).c_str());
+                  FormatXrefOrigin(idx, ref, &session.symbols()).c_str());
     out << line;
     if (args.show_args && (ref.type == analysis::XrefType::kCall ||
                            ref.type == analysis::XrefType::kJump)) {
@@ -702,7 +791,7 @@ int CmdFunc(Session& session, const ParsedArgs& args, std::ostream& out,
   }
 
   const auto& idx = session.index();
-  const auto ctx = idx.MakeAnnotationContext(session.image());
+  const auto ctx = idx.MakeAnnotationContext(session.image(), &session.symbols());
   const auto fn = analysis::AnalyzeFunction(ctx, idx.xrefs, *rva);
   const uint32_t size = fn.end_rva > fn.begin_rva ? (fn.end_rva - fn.begin_rva)
                                                   : 0;
@@ -738,7 +827,7 @@ int CmdFunc(Session& session, const ParsedArgs& args, std::ostream& out,
       jw.BeginObject();
       jw.FieldHex32("from_rva", inc.from_rva);
       jw.Field("type", analysis::XrefTypeName(inc.type));
-      jw.Field("func", FormatXrefOrigin(idx, inc));
+      jw.Field("func", FormatXrefOrigin(idx, inc, &session.symbols()));
       jw.EndObject();
     }
     jw.EndArray();
@@ -747,6 +836,27 @@ int CmdFunc(Session& session, const ParsedArgs& args, std::ostream& out,
     jw.BeginArray();
     for (uint32_t c : fn.callees) {
       jw.String(base::FormatRva(c));
+    }
+    jw.EndArray();
+
+    jw.Key("indirect_calls");
+    jw.BeginArray();
+    for (const auto& ic : fn.indirect_calls) {
+      jw.BeginObject();
+      jw.FieldHex32("slot_rva", ic.slot_rva);
+      if (!ic.section.empty()) {
+        jw.Field("section", ic.section);
+      }
+      if (ic.initial_target_rva != 0) {
+        jw.FieldHex32("initial_target_rva", ic.initial_target_rva);
+      }
+      jw.Key("writer_funcs");
+      jw.BeginArray();
+      for (uint32_t w : ic.writer_funcs) {
+        jw.String(base::FormatRva(w));
+      }
+      jw.EndArray();
+      jw.EndObject();
     }
     jw.EndArray();
 
@@ -789,7 +899,7 @@ int CmdFunc(Session& session, const ParsedArgs& args, std::ostream& out,
     return 0;
   }
 
-  out << "Function sub_" << base::FormatRva(fn.begin_rva).substr(2) << " ["
+  out << "Function " << FormatRvaLabel(fn.begin_rva, &session.symbols()) << " ["
       << base::FormatRva(fn.begin_rva) << " .. " << base::FormatRva(fn.end_rva)
       << "]  size=" << size << "B"
       << (fn.from_pdata ? " (.pdata" : " (no .pdata, estimated")
@@ -820,12 +930,39 @@ int CmdFunc(Session& session, const ParsedArgs& args, std::ostream& out,
     const auto& inc = fn.incoming[i];
     out << "    [" << analysis::XrefTypeName(inc.type) << "] "
         << base::FormatRva(inc.from_rva) << " in "
-        << FormatXrefOrigin(idx, inc) << "\n";
+        << FormatXrefOrigin(idx, inc, &session.symbols()) << "\n";
   }
 
   out << "  Callees (" << fn.callees.size() << "):\n";
   for (size_t i = 0; i < std::min(fn.callees.size(), cap); ++i) {
     out << "    " << base::FormatRva(fn.callees[i]) << "\n";
+  }
+
+  if (!fn.indirect_calls.empty()) {
+    out << "  Indirect Calls (.data fn ptrs) (" << fn.indirect_calls.size()
+        << "):\n";
+    for (const auto& ic : fn.indirect_calls) {
+      out << "    " << base::FormatRva(ic.slot_rva);
+      if (!ic.section.empty()) {
+        out << " [" << ic.section << "]";
+      }
+      if (ic.initial_target_rva != 0) {
+        out << "  init=" << base::FormatRva(ic.initial_target_rva);
+      }
+      if (!ic.writer_funcs.empty()) {
+        out << "  writers=[";
+        const size_t wcap = std::min<size_t>(ic.writer_funcs.size(), 6);
+        for (size_t w = 0; w < wcap; ++w) {
+          if (w > 0) out << ", ";
+          out << "sub_" << base::FormatRva(ic.writer_funcs[w]).substr(2);
+        }
+        if (ic.writer_funcs.size() > wcap) {
+          out << ", ...";
+        }
+        out << "]";
+      }
+      out << "\n";
+    }
   }
 
   if (!fn.imports.empty()) {
@@ -883,7 +1020,7 @@ int CmdDisasm(Session& session, const ParsedArgs& args, std::ostream& out,
   }
 
   const auto& idx = session.index();
-  const auto ctx = idx.MakeAnnotationContext(session.image());
+  const auto ctx = idx.MakeAnnotationContext(session.image(), &session.symbols());
   const auto res = explicit_count.has_value()
                        ? analysis::DisassembleRange(ctx, *rva, *explicit_count)
                        : analysis::DisassembleFunction(ctx, *rva,
@@ -896,6 +1033,8 @@ int CmdDisasm(Session& session, const ParsedArgs& args, std::ostream& out,
     jw.FieldHex32("end_rva", res.end_rva);
     jw.FieldBool("used_pdata", res.used_pdata);
     jw.FieldBool("truncated", res.truncated);
+    WriteDisasmPaginationStatus(
+        jw, res, explicit_count.value_or(args.max_insns));
     jw.FieldUint("chunk_count", res.chunk_count);
     jw.Key("instructions");
     jw.BeginArray();
@@ -1137,7 +1276,7 @@ int CmdContext(Session& session, const ParsedArgs& args, std::ostream& out,
   }
 
   const auto& idx = session.index();
-  const auto ctx = idx.MakeAnnotationContext(session.image());
+  const auto ctx = idx.MakeAnnotationContext(session.image(), &session.symbols());
   const auto fn = analysis::AnalyzeFunction(ctx, idx.xrefs, *rva);
   const auto dis =
       analysis::DisassembleFunction(ctx, fn.begin_rva, args.max_insns);
@@ -1146,7 +1285,7 @@ int CmdContext(Session& session, const ParsedArgs& args, std::ostream& out,
   std::vector<std::string> vtable_slots;
   for (const auto& inc : fn.incoming) {
     if (inc.type == analysis::XrefType::kPointer) {
-      const std::string origin = FormatXrefOrigin(idx, inc);
+      const std::string origin = FormatXrefOrigin(idx, inc, &session.symbols());
       if (origin != "<none>") {
         vtable_slots.push_back(origin);
       }
@@ -1201,7 +1340,7 @@ int CmdContext(Session& session, const ParsedArgs& args, std::ostream& out,
       jw.BeginObject();
       jw.FieldHex32("from_rva", inc.from_rva);
       jw.Field("type", analysis::XrefTypeName(inc.type));
-      jw.Field("func", FormatXrefOrigin(idx, inc));
+      jw.Field("func", FormatXrefOrigin(idx, inc, &session.symbols()));
       if (inc.type == analysis::XrefType::kCall ||
           inc.type == analysis::XrefType::kJump) {
         const auto cargs = analysis::ExtractCallArgs(ctx, inc.from_rva);
@@ -1223,6 +1362,27 @@ int CmdContext(Session& session, const ParsedArgs& args, std::ostream& out,
     jw.BeginArray();
     for (uint32_t c : fn.callees) {
       jw.String(base::FormatRva(c));
+    }
+    jw.EndArray();
+
+    jw.Key("indirect_calls");
+    jw.BeginArray();
+    for (const auto& ic : fn.indirect_calls) {
+      jw.BeginObject();
+      jw.FieldHex32("slot_rva", ic.slot_rva);
+      if (!ic.section.empty()) {
+        jw.Field("section", ic.section);
+      }
+      if (ic.initial_target_rva != 0) {
+        jw.FieldHex32("initial_target_rva", ic.initial_target_rva);
+      }
+      jw.Key("writer_funcs");
+      jw.BeginArray();
+      for (uint32_t w : ic.writer_funcs) {
+        jw.String(base::FormatRva(w));
+      }
+      jw.EndArray();
+      jw.EndObject();
     }
     jw.EndArray();
 
@@ -1254,6 +1414,7 @@ int CmdContext(Session& session, const ParsedArgs& args, std::ostream& out,
     jw.EndArray();
 
     jw.FieldBool("disasm_truncated", dis.truncated);
+    WriteDisasmPaginationStatus(jw, dis, args.max_insns);
     jw.Key("instructions");
     jw.BeginArray();
     for (const auto& ins : dis.instructions) {
@@ -1297,7 +1458,8 @@ int CmdContext(Session& session, const ParsedArgs& args, std::ostream& out,
   }
 
   // Compact text bundle.
-  out << "=== Context sub_" << base::FormatRva(fn.begin_rva).substr(2) << " ["
+  out << "=== Context " << FormatRvaLabel(fn.begin_rva, &session.symbols())
+      << " ["
       << base::FormatRva(fn.begin_rva) << " .. " << base::FormatRva(fn.end_rva)
       << "] ===\n";
   if (!vtable_slots.empty()) {
@@ -1313,7 +1475,7 @@ int CmdContext(Session& session, const ParsedArgs& args, std::ostream& out,
     const auto& inc = fn.incoming[i];
     out << "  [" << analysis::XrefTypeName(inc.type) << "] "
         << base::FormatRva(inc.from_rva) << " in "
-        << FormatXrefOrigin(idx, inc);
+        << FormatXrefOrigin(idx, inc, &session.symbols());
     if (inc.type == analysis::XrefType::kCall ||
         inc.type == analysis::XrefType::kJump) {
       const auto cargs = analysis::ExtractCallArgs(ctx, inc.from_rva);
@@ -1328,6 +1490,32 @@ int CmdContext(Session& session, const ParsedArgs& args, std::ostream& out,
     for (const auto& [srva, stext] : fn.strings) {
       out << "  " << base::FormatRva(srva) << "  \"" << EscapeInline(stext)
           << "\"\n";
+    }
+  }
+  if (!fn.indirect_calls.empty()) {
+    out << "Indirect Calls (.data fn ptrs) (" << fn.indirect_calls.size()
+        << "):\n";
+    for (const auto& ic : fn.indirect_calls) {
+      out << "  " << base::FormatRva(ic.slot_rva);
+      if (!ic.section.empty()) {
+        out << " [" << ic.section << "]";
+      }
+      if (ic.initial_target_rva != 0) {
+        out << "  init=" << base::FormatRva(ic.initial_target_rva);
+      }
+      if (!ic.writer_funcs.empty()) {
+        out << "  writers=[";
+        const size_t wcap = std::min<size_t>(ic.writer_funcs.size(), 6);
+        for (size_t w = 0; w < wcap; ++w) {
+          if (w > 0) out << ", ";
+          out << "sub_" << base::FormatRva(ic.writer_funcs[w]).substr(2);
+        }
+        if (ic.writer_funcs.size() > wcap) {
+          out << ", ...";
+        }
+        out << "]";
+      }
+      out << "\n";
     }
   }
   out << "\nDisasm (" << dis.instructions.size() << " insns"
@@ -1400,7 +1588,7 @@ int CmdLayout(Session& session, const ParsedArgs& args, std::ostream& out,
     return 1;
   }
 
-  const auto ctx = idx.MakeAnnotationContext(session.image());
+  const auto ctx = idx.MakeAnnotationContext(session.image(), &session.symbols());
   const size_t max_methods = args.count.value_or(64);
   const auto layout =
       analysis::AnalyzeClassLayout(ctx, idx.xrefs, *target_vt, max_methods);
@@ -1635,6 +1823,438 @@ int CmdDiff(Session& session, const ParsedArgs& args, std::ostream& out,
   return 0;
 }
 
+void WriteCallGraphNodeJson(
+    base::JsonWriter& jw, const analysis::CallGraphNode& node,
+    const std::unordered_map<uint32_t, std::string>* symbols) {
+  jw.BeginObject();
+  jw.FieldHex32("rva", node.rva);
+  if (symbols != nullptr) {
+    if (const auto it = symbols->find(node.rva); it != symbols->end()) {
+      jw.Field("name", it->second);
+    }
+  }
+  jw.FieldUint("size", node.size);
+  jw.FieldBool("from_pdata", node.from_pdata);
+  jw.FieldUint("incoming_xrefs", node.incoming_xrefs);
+  jw.FieldUint("total_callees", node.total_callees);
+  if (node.filtered_callees > 0) {
+    jw.FieldUint("filtered_callees", node.filtered_callees);
+  }
+  if (node.is_cycle) {
+    jw.FieldBool("cycle", true);
+  }
+  if (node.already_expanded) {
+    jw.FieldBool("already_expanded", true);
+  }
+  if (node.truncated_by_depth) {
+    jw.FieldBool("truncated_by_depth", true);
+  }
+  if (node.truncated_by_limit) {
+    jw.FieldBool("truncated_by_limit", true);
+  }
+  if (!node.vtables.empty()) {
+    jw.Key("vtables");
+    jw.BeginArray();
+    for (const auto& vt : node.vtables) {
+      jw.String(vt);
+    }
+    jw.EndArray();
+  }
+  if (!node.strings.empty()) {
+    jw.Key("strings");
+    jw.BeginArray();
+    for (const auto& s : node.strings) {
+      jw.String(s);
+    }
+    jw.EndArray();
+  }
+  jw.Key("children");
+  jw.BeginArray();
+  for (const auto& child : node.children) {
+    WriteCallGraphNodeJson(jw, child, symbols);
+  }
+  jw.EndArray();
+  jw.EndObject();
+}
+
+void PrintCallGraphNodeText(
+    std::ostream& out, const analysis::CallGraphNode& node,
+    const std::string& prefix, bool is_root, bool is_last,
+    const std::unordered_map<uint32_t, std::string>* symbols) {
+  if (!is_root) {
+    out << prefix << (is_last ? "`-- " : "|-- ");
+  }
+  out << FormatRvaLabel(node.rva, symbols) << " ["
+      << base::FormatRva(node.rva) << ", " << node.size << "B"
+      << (node.from_pdata ? "" : "?") << ", xrefs=" << node.incoming_xrefs
+      << "]";
+  if (node.is_cycle) {
+    out << "  <cycle>";
+  } else if (node.already_expanded) {
+    out << "  <already shown>";
+  } else if (node.truncated_by_depth && node.total_callees > 0) {
+    out << "  (+" << node.total_callees << " callees)";
+  }
+  if (!node.vtables.empty()) {
+    out << "  vt=[";
+    for (size_t i = 0; i < node.vtables.size(); ++i) {
+      if (i > 0) out << ", ";
+      out << node.vtables[i];
+    }
+    out << "]";
+  }
+  if (!node.strings.empty()) {
+    out << "  str=[";
+    for (size_t i = 0; i < node.strings.size(); ++i) {
+      if (i > 0) out << ", ";
+      out << "\"" << EscapeInline(node.strings[i], 48) << "\"";
+    }
+    out << "]";
+  }
+  out << "\n";
+
+  const std::string next_prefix =
+      is_root ? "" : (prefix + (is_last ? "    " : "|   "));
+  for (size_t i = 0; i < node.children.size(); ++i) {
+    PrintCallGraphNodeText(out, node.children[i], next_prefix,
+                           /*is_root=*/false,
+                           /*is_last=*/i + 1 == node.children.size() &&
+                               !node.truncated_by_limit,
+                           symbols);
+  }
+  if (node.truncated_by_limit) {
+    out << next_prefix << "`-- ... (truncated; " << node.total_callees
+        << " total callees)\n";
+  }
+}
+
+int CmdSig(Session& session, const ParsedArgs& args, std::ostream& out,
+           std::ostream& err) {
+  if (args.positional.empty()) {
+    err << "error: sig requires <rva>\n";
+    return 1;
+  }
+  const auto rva =
+      base::ParseRva(args.positional[0], session.image().image_base());
+  if (!rva.has_value()) {
+    err << "error: invalid RVA/VA: " << args.positional[0] << "\n";
+    return 1;
+  }
+
+  std::string warn;
+  session.EnsureIndex(MakeIndexOptions(args), &warn);
+  if (!warn.empty()) {
+    err << "[warn] " << warn << "\n";
+  }
+
+  const auto& idx = session.index();
+  const auto ctx = idx.MakeAnnotationContext(session.image(), &session.symbols());
+  const auto sig = analysis::AnalyzeFunctionSignature(ctx, idx.xrefs, *rva);
+
+  if (args.json) {
+    base::JsonWriter jw(true);
+    jw.BeginObject();
+    jw.FieldHex32("begin_rva", sig.begin_rva);
+    jw.FieldHex32("end_rva", sig.end_rva);
+    jw.Field("signature", sig.formatted_signature);
+
+    jw.Key("args");
+    jw.BeginArray();
+    for (const auto& a : sig.args) {
+      jw.BeginObject();
+      jw.FieldInt("slot", a.slot_index);
+      jw.Field("location", a.location);
+      jw.Field("canonical_reg", a.canonical_reg);
+      jw.FieldUint("width_bits", a.width_bits);
+      jw.FieldBool("is_float", a.is_float);
+      jw.FieldBool("is_pointer", a.is_pointer);
+      jw.FieldBool("read_in_callee", a.read_in_callee);
+      jw.Field("inferred_type", a.inferred_type);
+      jw.FieldUint("callsites_checked", a.callsites_checked);
+      jw.FieldUint("callsites_populated", a.callsites_populated);
+      if (!a.callsite_samples.empty()) {
+        jw.Key("callsite_samples");
+        jw.BeginArray();
+        for (const auto& s : a.callsite_samples) {
+          jw.String(s);
+        }
+        jw.EndArray();
+      }
+      jw.EndObject();
+    }
+    jw.EndArray();
+
+    jw.Key("return");
+    jw.BeginObject();
+    jw.Field("reg", sig.ret.reg);
+    jw.FieldUint("width_bits", sig.ret.width_bits);
+    jw.FieldBool("is_float", sig.ret.is_float);
+    jw.Field("inferred_type", sig.ret.inferred_type);
+    jw.Field("evidence", sig.ret.evidence);
+    jw.EndObject();
+
+    jw.Key("safetyhook");
+    jw.BeginObject();
+    jw.FieldBool("has_pdata", sig.safetyhook.has_pdata);
+    jw.FieldUint("function_size", sig.safetyhook.function_size);
+    jw.FieldUint("chunk_count", sig.safetyhook.chunk_count);
+    jw.FieldUint("prologue_decoded_bytes",
+                 sig.safetyhook.prologue_decoded_bytes);
+    jw.FieldBool("safe_14b_inline", sig.safetyhook.safe_14b_inline);
+    jw.FieldBool("has_rip_relative_in_14b",
+                 sig.safetyhook.has_rip_relative_in_14b);
+    jw.FieldBool("is_thunk", sig.safetyhook.is_thunk);
+    if (sig.safetyhook.thunk_to != 0) {
+      jw.FieldHex32("thunk_to", sig.safetyhook.thunk_to);
+    }
+    jw.Key("warnings");
+    jw.BeginArray();
+    for (const auto& w : sig.safetyhook.warnings) {
+      jw.String(w);
+    }
+    jw.EndArray();
+    jw.EndObject();
+
+    jw.EndObject();
+    out << jw.TakeString();
+    return 0;
+  }
+
+  out << "Signature: " << sig.formatted_signature << "\n";
+  out << "  Bounds:    [" << base::FormatRva(sig.begin_rva) << " .. "
+      << base::FormatRva(sig.end_rva) << "]  size="
+      << sig.safetyhook.function_size << "B"
+      << (sig.safetyhook.has_pdata ? " (.pdata)" : " (no .pdata)") << "\n";
+
+  out << "  Inputs (" << sig.args.size() << "):\n";
+  for (const auto& a : sig.args) {
+    char line[160];
+    std::snprintf(line, sizeof(line), "    [%d] %-12s  %3u-bit  %-18s",
+                  a.slot_index, a.location.c_str(), a.width_bits,
+                  a.inferred_type.c_str());
+    out << line;
+    if (a.callsites_checked > 0) {
+      out << "  callsites=" << a.callsites_populated << "/"
+          << a.callsites_checked;
+      if (!a.callsite_samples.empty()) {
+        out << " [";
+        for (size_t i = 0; i < a.callsite_samples.size(); ++i) {
+          if (i > 0) out << ", ";
+          out << a.callsite_samples[i];
+        }
+        out << "]";
+      }
+    }
+    out << "\n";
+  }
+
+  out << "  Return:    " << sig.ret.inferred_type << " (reg=" << sig.ret.reg
+      << "; " << sig.ret.evidence << ")\n";
+
+  out << "  SafetyHook 14B Inline: "
+      << (sig.safetyhook.safe_14b_inline ? "SAFE" : "UNSAFE")
+      << " (decoded=" << sig.safetyhook.prologue_decoded_bytes << "B"
+      << (sig.safetyhook.has_rip_relative_in_14b ? ", rip-rel in 14B" : "")
+      << ")\n";
+  if (sig.safetyhook.is_thunk) {
+    out << "  Thunk:     YES -> thunk_to: "
+        << base::FormatRva(sig.safetyhook.thunk_to) << "\n";
+  }
+  for (const auto& w : sig.safetyhook.warnings) {
+    out << "  [!] " << w << "\n";
+  }
+  return 0;
+}
+
+int CmdCallGraph(Session& session, const ParsedArgs& args, std::ostream& out,
+                 std::ostream& err) {
+  if (args.positional.empty()) {
+    err << "error: callgraph requires <rva>\n";
+    return 1;
+  }
+  const auto rva =
+      base::ParseRva(args.positional[0], session.image().image_base());
+  if (!rva.has_value()) {
+    err << "error: invalid RVA/VA: " << args.positional[0] << "\n";
+    return 1;
+  }
+
+  std::string warn;
+  session.EnsureIndex(MakeIndexOptions(args), &warn);
+  if (!warn.empty()) {
+    err << "[warn] " << warn << "\n";
+  }
+
+  const auto& idx = session.index();
+  const auto ctx = idx.MakeAnnotationContext(session.image(), &session.symbols());
+  analysis::CallGraphOptions opts;
+  opts.max_depth = args.depth;
+  opts.min_size = args.min_size;
+  if (args.limit > 0) {
+    opts.max_children_per_node = args.limit;
+  }
+  const auto root = analysis::BuildCallGraph(ctx, idx.xrefs, *rva, opts);
+
+  if (args.json) {
+    const bool partial = CallGraphHasTruncation(root);
+    base::JsonWriter jw(true);
+    jw.BeginObject();
+    jw.FieldHex32("root_rva", root.rva);
+    jw.FieldUint("depth", opts.max_depth);
+    jw.FieldUint("min_size", opts.min_size);
+    jw.Field("status", partial ? "partial" : "complete");
+    if (partial) {
+      jw.Key("next_call");
+      jw.BeginObject();
+      jw.Field("command", "callgraph");
+      jw.FieldHex32("rva", root.rva);
+      jw.FieldUint("depth", opts.max_depth + 1);
+      jw.FieldUint("min_size", opts.min_size);
+      jw.EndObject();
+    }
+    jw.Key("tree");
+    WriteCallGraphNodeJson(jw, root, &session.symbols());
+    jw.EndObject();
+    out << jw.TakeString();
+    return 0;
+  }
+
+  out << "CallGraph (depth=" << opts.max_depth
+      << ", min_size=" << opts.min_size << "B):\n";
+  PrintCallGraphNodeText(out, root, "", /*is_root=*/true, /*is_last=*/true,
+                         &session.symbols());
+  return 0;
+}
+
+int CmdSym(Session& session, const ParsedArgs& args, std::ostream& out,
+           std::ostream& err) {
+  const std::string sub =
+      args.positional.empty() ? "list" : args.positional[0];
+
+  if (sub == "list") {
+    std::vector<std::pair<uint32_t, std::string>> sorted(
+        session.symbols().begin(), session.symbols().end());
+    std::sort(sorted.begin(), sorted.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    if (args.json) {
+      base::JsonWriter jw(true);
+      jw.BeginObject();
+      jw.Field("symbols_path", session.symbols_path());
+      jw.FieldUint("total", sorted.size());
+      jw.Key("symbols");
+      jw.BeginArray();
+      for (const auto& [rva, name] : sorted) {
+        jw.BeginObject();
+        jw.FieldHex32("rva", rva);
+        jw.Field("name", name);
+        jw.EndObject();
+      }
+      jw.EndArray();
+      jw.EndObject();
+      out << jw.TakeString();
+      return 0;
+    }
+
+    out << "User Symbols (" << sorted.size() << ") [" << session.symbols_path()
+        << "]:\n";
+    for (const auto& [rva, name] : sorted) {
+      out << "  " << base::FormatRva(rva) << "  " << name << "\n";
+    }
+    return 0;
+  }
+
+  if (sub == "set") {
+    if (args.positional.size() < 3) {
+      err << "error: sym set requires <rva> <name>\n";
+      return 1;
+    }
+    const auto rva =
+        base::ParseRva(args.positional[1], session.image().image_base());
+    if (!rva.has_value()) {
+      err << "error: invalid RVA/VA: " << args.positional[1] << "\n";
+      return 1;
+    }
+    const std::string& name = args.positional[2];
+    session.mutable_symbols()[*rva] = name;
+    std::string save_err;
+    if (!session.SaveSymbols(&save_err)) {
+      err << "error: failed to save symbols: " << save_err << "\n";
+      return 1;
+    }
+    if (args.json) {
+      base::JsonWriter jw(true);
+      jw.BeginObject();
+      jw.Field("action", "set");
+      jw.FieldHex32("rva", *rva);
+      jw.Field("name", name);
+      jw.Field("symbols_path", session.symbols_path());
+      jw.EndObject();
+      out << jw.TakeString();
+      return 0;
+    }
+    out << "Set symbol " << base::FormatRva(*rva) << " = " << name << "\n";
+    return 0;
+  }
+
+  if (sub == "del" || sub == "delete" || sub == "rm") {
+    if (args.positional.size() < 2) {
+      err << "error: sym del requires <rva>\n";
+      return 1;
+    }
+    const auto rva =
+        base::ParseRva(args.positional[1], session.image().image_base());
+    if (!rva.has_value()) {
+      err << "error: invalid RVA/VA: " << args.positional[1] << "\n";
+      return 1;
+    }
+    const bool erased = session.mutable_symbols().erase(*rva) > 0;
+    std::string save_err;
+    if (!session.SaveSymbols(&save_err)) {
+      err << "error: failed to save symbols: " << save_err << "\n";
+      return 1;
+    }
+    if (args.json) {
+      base::JsonWriter jw(true);
+      jw.BeginObject();
+      jw.Field("action", "del");
+      jw.FieldHex32("rva", *rva);
+      jw.FieldBool("removed", erased);
+      jw.EndObject();
+      out << jw.TakeString();
+      return 0;
+    }
+    out << (erased ? "Removed symbol " : "No symbol found at ")
+        << base::FormatRva(*rva) << "\n";
+    return 0;
+  }
+
+  if (sub == "clear") {
+    const size_t count = session.symbols().size();
+    session.mutable_symbols().clear();
+    std::string save_err;
+    if (!session.SaveSymbols(&save_err)) {
+      err << "error: failed to save symbols: " << save_err << "\n";
+      return 1;
+    }
+    if (args.json) {
+      base::JsonWriter jw(true);
+      jw.BeginObject();
+      jw.Field("action", "clear");
+      jw.FieldUint("removed_count", count);
+      jw.EndObject();
+      out << jw.TakeString();
+      return 0;
+    }
+    out << "Cleared " << count << " symbols.\n";
+    return 0;
+  }
+
+  err << "error: unknown sym subcommand '" << sub
+      << "' (expected list|set|del|clear)\n";
+  return 1;
+}
+
 }  // namespace
 
 std::optional<Session> Session::Open(std::string_view target_exe_path,
@@ -1672,11 +2292,36 @@ void Session::EnsureIndex(const cache::IndexOptions& options,
                                    &cache_path_, warning_out);
 }
 
+void Session::EnsureSymbols(std::string_view cache_dir_override,
+                            std::string_view symbols_path_override,
+                            std::string* warning_out) {
+  const std::string resolved = cache::ResolveSymbolsFilePath(
+      image_, target_path_, cache_dir_override, symbols_path_override);
+  if (symbols_loaded_ && resolved == symbols_path_) {
+    return;
+  }
+  symbols_path_ = resolved;
+  symbols_ = cache::LoadSymbols(symbols_path_, warning_out);
+  symbols_loaded_ = true;
+}
+
+bool Session::SaveSymbols(std::string* error_out) const {
+  return cache::SaveSymbols(symbols_, symbols_path_, error_out);
+}
+
 int ExecuteCommand(Session& session, const ParsedArgs& args, std::ostream& out,
                    std::ostream& err) {
   if (args.help || args.command == "help") {
     out << UsageText();
     return 0;
+  }
+  std::string sym_warn;
+  session.EnsureSymbols(args.cache_dir, args.symbols_path, &sym_warn);
+  if (!sym_warn.empty()) {
+    err << "[warn] " << sym_warn << "\n";
+  }
+  if (args.command == "sym" || args.command == "symbols") {
+    return CmdSym(session, args, out, err);
   }
   if (args.command == "info") {
     return CmdInfo(session, args, out, err);
@@ -1699,6 +2344,12 @@ int ExecuteCommand(Session& session, const ParsedArgs& args, std::ostream& out,
   if (args.command == "func" || args.command == "fn") {
     return CmdFunc(session, args, out, err);
   }
+  if (args.command == "sig" || args.command == "signature") {
+    return CmdSig(session, args, out, err);
+  }
+  if (args.command == "callgraph" || args.command == "cg") {
+    return CmdCallGraph(session, args, out, err);
+  }
   if (args.command == "disasm" || args.command == "dis") {
     return CmdDisasm(session, args, out, err);
   }
@@ -1711,7 +2362,7 @@ int ExecuteCommand(Session& session, const ParsedArgs& args, std::ostream& out,
   if (args.command == "diff") {
     return CmdDiff(session, args, out, err);
   }
-  if (args.command == "find" || args.command == "sig") {
+  if (args.command == "find" || args.command == "aob") {
     return CmdFind(session, args, out, err);
   }
   if (args.command == "bytes" || args.command == "hex") {
@@ -1721,5 +2372,6 @@ int ExecuteCommand(Session& session, const ParsedArgs& args, std::ostream& out,
   err << "error: unknown command '" << args.command << "'\n";
   return 1;
 }
+
 
 }  // namespace reclidra::cli

@@ -6,6 +6,7 @@
 
 #include "reclidra/base/glob.h"
 #include "reclidra/base/hex.h"
+#include "reclidra/base/json_reader.h"
 #include "reclidra/base/json_writer.h"
 #include "reclidra/base/mapped_file.h"
 #include "reclidra/cli/args.h"
@@ -50,7 +51,21 @@ TEST(JsonWriterTest, ProducesValidEscapedJson) {
   const std::string expected =
       "{\"name\":\"a\\\"b\\\\c\\n\",\"rva\":\"0x00000010\","
       "\"items\":[1,true,null]}";
-  EXPECT_EQ(jw.TakeString(), expected);
+  const std::string actual = jw.TakeString();
+  EXPECT_EQ(actual, expected);
+
+  std::string err;
+  const auto parsed = ParseJson(actual, &err);
+  ASSERT_TRUE(parsed.has_value()) << err;
+  EXPECT_EQ(parsed->GetString("name"), "a\"b\\c\n");
+  EXPECT_EQ(parsed->GetString("rva"), "0x00000010");
+  const auto* items = parsed->Find("items");
+  ASSERT_NE(items, nullptr);
+  ASSERT_TRUE(items->IsArray());
+  ASSERT_EQ(items->array_val.size(), 3U);
+  EXPECT_EQ(items->array_val[0].int_val, 1);
+  EXPECT_TRUE(items->array_val[1].bool_val);
+  EXPECT_TRUE(items->array_val[2].IsNull());
 }
 
 TEST(ArgsTest, TokenizesQuotesAndParsesFlags) {
@@ -70,6 +85,27 @@ TEST(ArgsTest, TokenizesQuotesAndParsesFlags) {
   EXPECT_TRUE(parsed->icase);
   EXPECT_TRUE(parsed->show_xrefs);
   EXPECT_EQ(parsed->limit, 25U);
+}
+
+TEST(ArgsTest, ParsesRttiAndCallgraphFlags) {
+  std::string err;
+  const auto rtti_tokens = cli::TokenizeCommandLine(
+      R"(rtti "*" --base CMapIcon --exclude "NDefines::*, std::*")");
+  const auto rtti_args =
+      cli::ParseShellTokens(rtti_tokens, "C:\\hoi4.exe", &err);
+  ASSERT_TRUE(rtti_args.has_value()) << err;
+  EXPECT_EQ(rtti_args->base_filter, "CMapIcon");
+  ASSERT_EQ(rtti_args->exclude_globs.size(), 2U);
+  EXPECT_EQ(rtti_args->exclude_globs[0], "NDefines::*");
+  EXPECT_EQ(rtti_args->exclude_globs[1], "std::*");
+
+  const auto cg_tokens =
+      cli::TokenizeCommandLine("callgraph 0x1000 --depth 3 --min-size 64");
+  const auto cg_args = cli::ParseShellTokens(cg_tokens, "C:\\hoi4.exe", &err);
+  ASSERT_TRUE(cg_args.has_value()) << err;
+  EXPECT_EQ(cg_args->command, "callgraph");
+  EXPECT_EQ(cg_args->depth, 3U);
+  EXPECT_EQ(cg_args->min_size, 64U);
 }
 
 TEST(MappedFileTest, SanitizesFileStem) {

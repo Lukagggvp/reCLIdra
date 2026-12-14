@@ -63,6 +63,8 @@ add_library(reclidra_base STATIC
   reclidra/base/glob.cc
   reclidra/base/hex.h
   reclidra/base/hex.cc
+  reclidra/base/json_reader.h
+  reclidra/base/json_reader.cc
   reclidra/base/json_writer.h
   reclidra/base/json_writer.cc
   reclidra/base/mapped_file.h
@@ -88,10 +90,14 @@ target_link_libraries(reclidra_pe PUBLIC reclidra_base)
 add_library(reclidra_analysis STATIC
   reclidra/analysis/call_args.h
   reclidra/analysis/call_args.cc
+  reclidra/analysis/call_graph.h
+  reclidra/analysis/call_graph.cc
   reclidra/analysis/class_layout.h
   reclidra/analysis/class_layout.cc
   reclidra/analysis/disassembler.h
   reclidra/analysis/disassembler.cc
+  reclidra/analysis/function_signature.h
+  reclidra/analysis/function_signature.cc
   reclidra/analysis/index_diff.h
   reclidra/analysis/index_diff.cc
   reclidra/analysis/pattern_scanner.h
@@ -116,6 +122,8 @@ add_library(reclidra_cache STATIC
   reclidra/cache/index_model.h
   reclidra/cache/index_store.h
   reclidra/cache/index_store.cc
+  reclidra/cache/symbol_store.h
+  reclidra/cache/symbol_store.cc
 )
 reclidra_configure_target(reclidra_cache)
 target_link_libraries(reclidra_cache
@@ -130,6 +138,8 @@ add_library(reclidra_cli STATIC
   reclidra/cli/args.cc
   reclidra/cli/commands.h
   reclidra/cli/commands.cc
+  reclidra/cli/mcp_server.h
+  reclidra/cli/mcp_server.cc
   reclidra/cli/shell.h
   reclidra/cli/shell.cc
 )

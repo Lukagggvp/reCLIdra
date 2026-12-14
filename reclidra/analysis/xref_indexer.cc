@@ -332,6 +332,7 @@ FunctionSummary AnalyzeFunction(const AnnotationContext& ctx,
   ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
 
   std::unordered_set<uint32_t> seen_callees;
+  std::unordered_set<uint32_t> seen_indirect_calls;
   std::unordered_set<uint32_t> seen_imports;
   std::unordered_set<uint32_t> seen_strings;
   std::unordered_set<uint32_t> seen_vtables;
@@ -405,6 +406,49 @@ FunctionSummary AnalyzeFunction(const AnnotationContext& ctx,
         }
 
         const XrefType xtype = ClassifyInstructionXref(insn, op);
+        if (is_rip_mem && (xtype == XrefType::kCall ||
+                           (xtype == XrefType::kJump &&
+                            !is_in_this_function(t)))) {
+          if (seen_indirect_calls.insert(t).second) {
+            IndirectCallRef icall;
+            icall.slot_rva = t;
+            if (const auto* sec = ctx.image->FindSectionByRva(t);
+                sec != nullptr) {
+              icall.section = sec->name;
+            }
+            // Check static initial pointer stored in the slot (if any).
+            if (const auto slot_bytes = ctx.image->SliceAtRva(t, 8);
+                slot_bytes.size() == 8) {
+              uint64_t qword = 0;
+              std::memcpy(&qword, slot_bytes.data(), sizeof(qword));
+              if (const auto init_rva = ctx.image->VaToRva(qword);
+                  init_rva.has_value()) {
+                const auto* init_sec = ctx.image->FindSectionByRva(*init_rva);
+                if (init_sec != nullptr && init_sec->IsExecutable()) {
+                  icall.initial_target_rva = *init_rva;
+                }
+              }
+            }
+            // Collect unique writer functions from the XREF index.
+            std::unordered_set<uint32_t> seen_writers;
+            for (const auto& wref : FindXrefsTo(xrefs, t)) {
+              if (wref.type != XrefType::kWrite) {
+                continue;
+              }
+              uint32_t writer_rva = wref.from_rva;
+              if (ctx.pdata != nullptr &&
+                  wref.from_func_idx != kNoFunction &&
+                  wref.from_func_idx < ctx.pdata->functions().size()) {
+                writer_rva = ctx.pdata->functions()[wref.from_func_idx].begin_rva;
+              }
+              if (seen_writers.insert(writer_rva).second) {
+                icall.writer_funcs.push_back(writer_rva);
+              }
+            }
+            summary.indirect_calls.push_back(std::move(icall));
+          }
+          continue;
+        }
         if (xtype == XrefType::kCall ||
             (xtype == XrefType::kJump && !is_in_this_function(t))) {
           if (seen_callees.insert(t).second) {

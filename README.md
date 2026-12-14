@@ -1,8 +1,8 @@
-# reCLIdra
+# reCLIdra 
 
-Offline CLI indexer and annotated disassembler for 64-bit Windows PE binaries.
+Offline CLI indexer and annotated disassembler for 64-bit Windows PE binaries (in particular for hoi4.exe).
 
-reCLIdra indexes a 50+ MB MSVC x64 executable in a single pass (under a second on a 56 MB `hoi4.exe`), writes a binary `.rcidx` cache to disk, and serves follow-up queries directly from that cache. Every command supports `--json`, pagination, and deterministic RVAs for scripts and AI agents, alongside plain terminal output and an interactive `shell` mode.
+reCLIdra indexes a 50+ MB MSVC x64 executable in a single pass, writes a binary `.rcidx` cache to disk, and serves follow-up queries directly from that cache. Every command supports `--json`, pagination, and deterministic RVAs for scripts and AI agents, alongside plain terminal output and an interactive `shell` mode.
 
 ## Features
 
@@ -42,17 +42,21 @@ reclidra <command> <full_path_to_exe> [args...] [options...]
 | `info <exe>` | PE headers, sections, PDB info, and index statistics |
 | `index <exe> [--rebuild]` | Build or force-rebuild the `.rcidx` cache |
 | `str <exe> <query> [-i] [-x]` | Search strings (substring or glob `*`); `-x` includes XREFs |
-| `rtti <exe> <pattern> [-i] [-s]` | Search MSVC RTTI classes & VTables; `-s` previews slots |
+| `rtti <exe> <pattern> [-i] [-s]` | Search MSVC RTTI classes & VTables (`--base`, `--exclude`); `-s` previews slots |
 | `slots <exe> <vtable_rva> [-c N]` | Inspect VTable slots (`.pdata` size, `stub`/`thunk`/`func`/getter/adjustor) |
 | `xrefs <exe> <rva> [-t kind] [-a]` | Incoming XREFs (`all\|call\|jmp\|read\|write\|lea\|data\|ptr`); `-a` recovers call args |
-| `func <exe> <rva>` | Function summary: bounds, unwind info, callers, callees, imports, strings, VTables |
+| `func <exe> <rva>` | Function summary: bounds, unwind, callers, callees, indirect `.data` calls, imports, strings, VTables |
+| `sig <exe> <rva>` | Recover Microsoft x64 ABI inputs/return & SafetyHook 14B prologue / thunk safety |
+| `callgraph <exe> <rva>` | Recursive call tree with sizes, XREF counts, VTables, and strings (`--depth`, `--min-size`) |
 | `disasm <exe> <rva> [-c N]` | Annotated disassembly with `loc_` labels and switch jump tables |
 | `context <exe> <rva>` | Unified function bundle (metadata, VTable slots, XREFs + args, disasm) |
 | `layout <exe> <class_or_vtable>` | Reconstruct C++ class fields from constructors & VTable methods |
 | `diff <old_exe> <new_exe>` | Compare RTTI VTables (added/removed/slot changes) & strings between builds |
 | `find <exe> <hex_pattern>` | Scan wildcard hex signature (`"48 89 5C ?? 57"`) |
 | `bytes <exe> <rva> [len]` | Hex + ASCII dump (default length: 64 bytes) |
+| `sym <exe> <list\|set\|del\|clear>` | Manage persistent user symbol overlay (`symbols.json`) |
 | `shell <exe>` | Interactive REPL keeping the index loaded in RAM |
+| `mcp <exe>` | Run stdio JSON-RPC 2.0 MCP server keeping index & symbols in RAM |
 
 ### Common Options
 
@@ -65,8 +69,13 @@ reclidra <command> <full_path_to_exe> [args...] [options...]
 | `--max-xrefs <N>` | Cap for incoming XREFs in `context` (default `25`) |
 | `--icase, -i` | Case-insensitive matching (`str`, `rtti`, `layout`) |
 | `--args, -a` | Recover `rcx`/`rdx`/`r8`/`r9` call arguments (`xrefs`) |
+| `--base <ClassName>` | Filter RTTI classes inheriting from a base class (`rtti`) |
+| `--exclude <glob,...>` | Exclude RTTI classes matching comma-separated globs (`rtti`) |
+| `--depth, -d <N>` | Max recursion depth for `callgraph` (default `2`) |
+| `--min-size <B>` | Minimum callee size in bytes for `callgraph` (default `0`) |
 | `--section <name>` | Section filter for `find` (default: executable sections, `*` = all) |
 | `--no-cache` / `--rebuild` / `--cache-dir <dir>` | Control `.rcidx` caching (`RECLIDRA_CACHE_DIR` env var is also supported) |
+| `--symbols <path>` | Override path to user `symbols.json` overlay |
 
 ### Examples
 
@@ -102,5 +111,3 @@ reclidra <command> <full_path_to_exe> [args...] [options...]
 # Launch an interactive REPL session
 .\reclidra.exe shell "C:\path\to\app.exe"
 ```
-
-### YES YOU CAN USE THIS TO PARSE HOI4.EXE!!!

@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 #include "reclidra/base/mapped_file.h"
 #include "reclidra/cache/index_model.h"
@@ -34,10 +35,29 @@ class Session {
   [[nodiscard]] const std::string& cache_path() const noexcept {
     return cache_path_;
   }
+  [[nodiscard]] const std::unordered_map<uint32_t, std::string>& symbols()
+      const noexcept {
+    return symbols_;
+  }
+  [[nodiscard]] std::unordered_map<uint32_t, std::string>& mutable_symbols()
+      noexcept {
+    return symbols_;
+  }
+  [[nodiscard]] const std::string& symbols_path() const noexcept {
+    return symbols_path_;
+  }
 
   // Ensures the BinaryIndex is loaded in RAM (or forces a rebuild).
   void EnsureIndex(const cache::IndexOptions& options,
                    std::string* warning_out = nullptr);
+
+  // Ensures user symbol overlay (`symbols.json`) is loaded into RAM.
+  void EnsureSymbols(std::string_view cache_dir_override = "",
+                     std::string_view symbols_path_override = "",
+                     std::string* warning_out = nullptr);
+
+  // Persists the current in-memory symbol overlay to `symbols_path_`.
+  [[nodiscard]] bool SaveSymbols(std::string* error_out = nullptr) const;
 
  private:
   std::string target_path_;
@@ -46,6 +66,9 @@ class Session {
   std::optional<cache::BinaryIndex> index_;
   cache::IndexTimings timings_;
   std::string cache_path_;
+  std::unordered_map<uint32_t, std::string> symbols_;
+  std::string symbols_path_;
+  bool symbols_loaded_ = false;
 };
 
 // Executes a parsed CLI or REPL command against `session`. Returns exit code

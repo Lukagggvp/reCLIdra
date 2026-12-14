@@ -2,6 +2,7 @@
 #define RECLIDRA_CLI_ARGS_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -28,9 +29,14 @@ struct ParsedArgs {
   std::optional<size_t> count;
   size_t max_insns = 400;
   size_t max_xrefs = 25;
+  size_t depth = 2;
+  uint32_t min_size = 0;
   std::string xref_type = "all";
   std::string section_filter;
+  std::string base_filter;
+  std::vector<std::string> exclude_globs;
   std::string cache_dir;
+  std::string symbols_path;
 };
 
 // Parses top-level argv: `reclidra <command> <target_exe> [args...] [flags]`.
